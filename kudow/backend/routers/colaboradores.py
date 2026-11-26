@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from typing import List
 
@@ -11,12 +11,14 @@ router = APIRouter(
     tags=["Colaboradores"]
 )
 
+
 def check_admin_permission(current_user: models.Usuario):
     if current_user.tipo_usuario not in ['MASTER', 'ENTIDADE']:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Acesso permitido apenas para administradores ou entidades."
         )
+
 
 @router.post("/", response_model=schemas.ColaboradorResponse, status_code=status.HTTP_201_CREATED)
 def create_colaborador(
@@ -25,15 +27,24 @@ def create_colaborador(
     current_user: models.Usuario = Depends(get_current_user)
 ):
     check_admin_permission(current_user)
-    db_colaborador = models.Colaborador(**colaborador.model_dump())
+    data = colaborador.model_dump()
+    if current_user.tipo_usuario == 'ENTIDADE':
+        data["entidade_id"] = current_user.entidade_id
+    db_colaborador = models.Colaborador(**data)
     db.add(db_colaborador)
     db.commit()
     db.refresh(db_colaborador)
     return db_colaborador
 
+
 @router.get("/", response_model=List[schemas.ColaboradorResponse])
-def get_colaboradores(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+def get_colaboradores(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+    db: Session = Depends(get_db)
+):
     return db.query(models.Colaborador).offset(skip).limit(limit).all()
+
 
 @router.get("/{colaborador_id}", response_model=schemas.ColaboradorResponse)
 def get_colaborador(colaborador_id: int, db: Session = Depends(get_db)):
@@ -41,6 +52,7 @@ def get_colaborador(colaborador_id: int, db: Session = Depends(get_db)):
     if not db_colaborador:
         raise HTTPException(status_code=404, detail="Colaborador não encontrado")
     return db_colaborador
+
 
 @router.delete("/{colaborador_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_colaborador(
@@ -52,6 +64,12 @@ def delete_colaborador(
     db_colaborador = db.query(models.Colaborador).filter(models.Colaborador.codcola == colaborador_id).first()
     if not db_colaborador:
         raise HTTPException(status_code=404, detail="Colaborador não encontrado")
+
+    if current_user.tipo_usuario == 'ENTIDADE' and db_colaborador.entidade_id != current_user.entidade_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sua entidade só pode remover colaboradores vinculados a ela."
+        )
 
     db.delete(db_colaborador)
     db.commit()

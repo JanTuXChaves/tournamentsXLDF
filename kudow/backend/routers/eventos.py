@@ -1,11 +1,15 @@
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, status, UploadFile, File
+from fastapi.responses import PlainTextResponse, StreamingResponse
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 import models, schemas
 from database import get_db
-from dependencies import get_current_user
-import os, csv, io, re
+from dependencies import get_current_user, get_optional_current_user
+from security import get_password_hash
+from security_utils import MAX_CSV_BYTES, sanitize_csv_cell
+import os, csv, io, re, secrets
 from typing import Optional
 from collections import defaultdict
 from reportlab.pdfgen import canvas
@@ -80,7 +84,12 @@ def criar_evento(evento: schemas.EventoCreate, db: Session = Depends(get_db), cu
     return novo_evento
 
 @router.get("/", response_model=list[schemas.EventoResponse])
-def listar_eventos(q: Optional[str] = None, db: Session = Depends(get_db), skip: int = 0, limit: int = 100):
+def listar_eventos(
+    q: Optional[str] = None,
+    db: Session = Depends(get_db),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500)
+):
     query = db.query(models.Evento)
     if q:
         search = f"%{q.strip()}%"
@@ -240,19 +249,14 @@ def gerar_chaves(
     db: Session = Depends(get_db),
     current_user: models.Usuario = Depends(get_current_user)
 ):
+    if not current_user or current_user.tipo_usuario not in ['MASTER', 'ENTIDADE']:
+        raise HTTPException(status_code=403, detail="Você não tem permissão para gerenciar as chaves deste evento.")
+
     evento = db.query(models.Evento).filter(models.Evento.codevent == evento_id).first()
     if not evento:
         raise HTTPException(status_code=404, detail="Evento não encontrado")
     if current_user.tipo_usuario == 'ENTIDADE' and evento.entidade_responsavel_id != current_user.entidade_id:
         raise HTTPException(status_code=403, detail="Sua entidade não é a organizadora responsável por este torneio.")
-
-    if current_user.tipo_usuario not in ['MASTER', 'ENTIDADE']:
-        raise HTTPException(status_code=403, detail="Você não tem permissão para gerenciar as chaves deste evento.")
-    if current_user.tipo_usuario == 'ENTIDADE' and evento.entidade_responsavel_id != current_user.entidade_id:
-        raise HTTPException(status_code=403, detail="Sua entidade não tem permissão para gerenciar as chaves deste evento.")
-
-    db.query(models.Partida).filter(models.Partida.evento_id == evento_id).delete()
-    db.commit()
 
     inscricoes = db.query(models.Inscricao).filter(
         models.Inscricao.evento_id == evento_id,
@@ -261,6 +265,12 @@ def gerar_chaves(
 
     if not inscricoes:
         raise HTTPException(status_code=400, detail="Nenhuma inscrição confirmada para este evento")
+
+    db.query(models.Partida).filter(models.Partida.evento_id == evento_id).update(
+        {"proxima_partida_id": None}, synchronize_session=False
+    )
+    db.query(models.Partida).filter(models.Partida.evento_id == evento_id).delete(synchronize_session=False)
+    db.commit()
 
     por_categoria = defaultdict(list)
     for insc in inscricoes:
@@ -418,7 +428,7 @@ BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PDF_DIR = os.path.join(BACKEND_DIR, "media", "pdfs")
 os.makedirs(PDF_DIR, exist_ok=True)
 
-@router.get("/{evento_id}/pdf", response_class=FileResponse)
+@router.get("/{evento_id}/pdf")
 def gerar_pdf_chaves(evento_id: int, db: Session = Depends(get_db)):
     evento = db.query(models.Evento).filter(models.Evento.codevent == evento_id).first()
     if not evento:
@@ -426,24 +436,10 @@ def gerar_pdf_chaves(evento_id: int, db: Session = Depends(get_db)):
 
     partidas = db.query(models.Partida).filter(models.Partida.evento_id == evento_id).all()
     if not partidas:
-        try:
-            gerar_chaves(evento_id=evento_id, formato="MATA_MATA", db=db, current_user=None)
-            partidas = db.query(models.Partida).filter(models.Partida.evento_id == evento_id).all()
-        except Exception:
-            pass
+        raise HTTPException(status_code=400, detail="Ainda não existem chaves geradas para este evento.")
 
-    if not partidas:
-        raise HTTPException(status_code=400, detail="Ainda não existem atletas com inscrições confirmadas para gerar as chaves deste evento.")
-
-    file_path = os.path.join(PDF_DIR, f"chaves_evento_{evento_id}.pdf")
-
-    if os.path.exists(file_path):
-        try:
-            os.remove(file_path)
-        except Exception:
-            pass
-
-    c = canvas.Canvas(file_path, pagesize=landscape(A4))
+    buffer = io.BytesIO()
+    c = canvas.Canvas(buffer, pagesize=landscape(A4))
     largura, altura = landscape(A4)
 
     por_categoria = defaultdict(list)
@@ -620,15 +616,31 @@ def gerar_pdf_chaves(evento_id: int, db: Session = Depends(get_db)):
         c.showPage()
 
     c.save()
-    return FileResponse(
-        file_path,
+    buffer.seek(0)
+    safe_ev_name = re.sub(r"[^A-Za-z0-9_-]+", "_", evento.evento or f"Evento_{evento_id}").strip("_") or f"Evento_{evento_id}"
+    return StreamingResponse(
+        buffer,
         media_type="application/pdf",
-        filename=f"Chaves_{evento.evento}.pdf",
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+        headers={
+            "Content-Disposition": f"attachment; filename=Chaves_{safe_ev_name}.pdf",
+            "Cache-Control": "no-cache, no-store, must-revalidate"
+        }
     )
 
 @router.get("/{evento_id}/inscricoes")
-def listar_inscricoes_evento(evento_id: int, db: Session = Depends(get_db)):
+def listar_inscricoes_evento(
+    evento_id: int,
+    db: Session = Depends(get_db),
+    current_user: Optional[models.Usuario] = Depends(get_optional_current_user)
+):
+    evento = db.query(models.Evento).filter(models.Evento.codevent == evento_id).first()
+    pode_ver_cpf = bool(
+        current_user and (
+            current_user.tipo_usuario == "MASTER" or
+            (current_user.tipo_usuario == "ENTIDADE" and evento and evento.entidade_responsavel_id == current_user.entidade_id)
+        )
+    )
+
     inscricoes = db.query(models.Inscricao).filter(
         models.Inscricao.evento_id == evento_id
     ).all()
@@ -653,7 +665,7 @@ def listar_inscricoes_evento(evento_id: int, db: Session = Depends(get_db)):
                 "inscricao_id": insc.codinsc,
                 "atleta_id": atleta.codatl,
                 "atleta_nome": atleta.nome,
-                "cpf": atleta.cpf,
+                "cpf": atleta.cpf if pode_ver_cpf else None,
                 "faixa": atleta.faixa,
                 "peso": peso_atual,
                 "sexo": atleta.sexo,
@@ -821,11 +833,14 @@ async def importar_csv_atletas_torneio(
     if current_user.tipo_usuario == 'ENTIDADE' and evento.entidade_responsavel_id != current_user.entidade_id:
         raise HTTPException(status_code=403, detail="Sua entidade não é a organizadora responsável por este torneio.")
 
-    if not file.filename.endswith('.csv'):
+    if not file.filename or not file.filename.lower().endswith('.csv'):
         raise HTTPException(status_code=400, detail="Formato inválido. Por favor, envie um arquivo .csv")
 
+    contents = await file.read(MAX_CSV_BYTES + 1)
+    if len(contents) > MAX_CSV_BYTES:
+        raise HTTPException(status_code=413, detail="Arquivo CSV excede o tamanho máximo permitido de 2 MB.")
+
     try:
-        contents = await file.read()
         decoded_content = contents.decode('utf-8-sig')
         csv_reader = csv.DictReader(io.StringIO(decoded_content))
 
@@ -844,22 +859,21 @@ async def importar_csv_atletas_torneio(
         inscritos_no_torneio = 0
         erros = []
 
-        from security import get_password_hash
         from datetime import datetime
 
         for idx, row in enumerate(csv_reader, start=2):
             total_processados += 1
-            nome = (row.get('Nome') or row.get('nome') or row.get('Atleta') or '').strip()
+            nome = sanitize_csv_cell(row.get('Nome') or row.get('nome') or row.get('Atleta') or '') or ''
             cpf_raw = (row.get('CPF') or row.get('cpf') or '').strip()
-            categoria_str = (row.get('Categoria') or row.get('categoria') or row.get('Nome_Categoria') or '').strip()
-            faixa = (row.get('Faixa') or row.get('faixa') or row.get('Graduacao') or '').strip()
+            categoria_str = sanitize_csv_cell(row.get('Categoria') or row.get('categoria') or row.get('Nome_Categoria') or '') or ''
+            faixa = sanitize_csv_cell(row.get('Faixa') or row.get('faixa') or row.get('Graduacao') or '') or ''
             peso_raw = row.get('Peso') or row.get('peso') or ''
             sexo = (row.get('Sexo') or row.get('sexo') or 'MASCULINO').strip().upper()
             if sexo not in ['MASCULINO', 'FEMININO']:
                 sexo = 'MASCULINO'
-            entidade_nome = (row.get('Entidade') or row.get('entidade') or row.get('Academia') or row.get('Clube') or '').strip()
+            entidade_nome = sanitize_csv_cell(row.get('Entidade') or row.get('entidade') or row.get('Academia') or row.get('Clube') or '') or ''
             estado = (row.get('Estado') or row.get('estado') or row.get('UF') or 'SP').strip().upper()[:2]
-            email = (row.get('Email') or row.get('email') or '').strip()
+            email = (row.get('Email') or row.get('email') or '').strip().lower()
             data_nasc_str = (row.get('Data_Nascimento') or row.get('Data de Nascimento') or row.get('data_nascimento') or '').strip()
 
             if not nome:
@@ -872,8 +886,10 @@ async def importar_csv_atletas_torneio(
             peso_num = None
             if peso_raw:
                 try:
-                    peso_num = float(str(peso_raw).replace(',', '.').strip())
-                except:
+                    val_peso = float(str(peso_raw).replace(',', '.').strip())
+                    if 0 < val_peso <= 400:
+                        peso_num = val_peso
+                except Exception:
                     pass
 
             data_nasc = None
@@ -882,27 +898,30 @@ async def importar_csv_atletas_torneio(
                     try:
                         data_nasc = datetime.strptime(data_nasc_str, fmt).date()
                         break
-                    except:
+                    except Exception:
                         pass
 
             entidade_id = current_user.entidade_id
-            if entidade_nome:
+            if current_user.tipo_usuario == 'MASTER' and entidade_nome:
                 entidade_existente = db.query(models.Entidade).filter(
-                    models.Entidade.nome.ilike(f"%{entidade_nome}%")
+                    func.lower(models.Entidade.nome) == entidade_nome.lower()
                 ).first()
                 if entidade_existente:
                     entidade_id = entidade_existente.codenti
-                elif current_user.tipo_usuario == 'MASTER':
+                else:
                     nova_ent = models.Entidade(nome=entidade_nome, estado=estado or 'SP')
                     db.add(nova_ent)
                     db.flush()
                     entidade_id = nova_ent.codenti
 
             atleta = None
-            if cpf_clean and len(cpf_clean) >= 6:
+            if cpf_clean and len(cpf_clean) == 11:
                 atleta = db.query(models.Atleta).filter(
                     (models.Atleta.cpf == cpf_formatado) | (models.Atleta.cpf == cpf_clean)
                 ).first()
+                if atleta and current_user.tipo_usuario == 'ENTIDADE' and atleta.entidade_id not in (None, current_user.entidade_id):
+                    erros.append(f"Linha {idx}: CPF já pertence a atleta de outra entidade.")
+                    continue
 
             if not atleta and nome:
                 atleta = db.query(models.Atleta).filter(
@@ -911,6 +930,9 @@ async def importar_csv_atletas_torneio(
                 ).first()
 
             if atleta:
+                if atleta.status_bloqueio:
+                    erros.append(f"Linha {idx}: Atleta '{nome}' está bloqueado ({atleta.motivo_bloqueio or 'restrição'}).")
+                    continue
                 ja_existentes += 1
                 if faixa and not atleta.faixa: atleta.faixa = faixa
                 if peso_num and not atleta.peso: atleta.peso = peso_num
@@ -933,15 +955,16 @@ async def importar_csv_atletas_torneio(
                 db.flush()
 
                 if email:
-                    usuario_existente = db.query(models.Usuario).filter(models.Usuario.email == email).first()
+                    usuario_existente = db.query(models.Usuario).filter(func.lower(models.Usuario.email) == email).first()
                     if not usuario_existente:
                         novo_usuario = models.Usuario(
                             email=email,
                             nome=nome,
-                            hashed_password=get_password_hash("123456"),
+                            hashed_password=get_password_hash(secrets.token_urlsafe(12)),
                             tipo_usuario='ATLETA',
                             atleta_id=atleta.codatl,
-                            deve_mudar_senha=True
+                            deve_mudar_senha=True,
+                            token_version=0,
                         )
                         db.add(novo_usuario)
                         db.flush()
@@ -965,6 +988,7 @@ async def importar_csv_atletas_torneio(
             if inscricao:
                 inscricao.categoria_id = cat_alvo_id
                 inscricao.status = "CONFIRMADA"
+                inscritos_no_torneio += 1
             else:
                 nova_insc = models.Inscricao(
                     evento_id=evento_id,
@@ -982,12 +1006,15 @@ async def importar_csv_atletas_torneio(
             "total_processados": total_processados,
             "cadastrados_novos": cadastrados_novos,
             "ja_existentes": ja_existentes,
-            "inscritos_no_torneio": total_processados - len(erros),
+            "inscritos_no_torneio": inscritos_no_torneio,
             "erros": erros
         }
-    except Exception as e:
+    except HTTPException:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Erro ao processar arquivo CSV: {str(e)}")
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=500, detail="Erro interno ao processar arquivo CSV.")
 
 @router.get("/{evento_id}/inscricoes/sem-par")
 @router.get("/{evento_id}/inscricoes-sem-par")
@@ -1080,12 +1107,18 @@ def atualizar_resultado(
     if not evento:
         raise HTTPException(status_code=404, detail="Evento associado à partida não encontrado")
 
-    if current_user.tipo_usuario not in ['MASTER', 'ARBITRO']:
-        if current_user.tipo_usuario == 'ENTIDADE':
-            if evento.entidade_responsavel_id != current_user.entidade_id:
-                raise HTTPException(status_code=403, detail="Sua entidade não tem permissão para gerenciar as partidas deste evento.")
-        else:
-            raise HTTPException(status_code=403, detail="Acesso negado.")
+    if current_user.tipo_usuario == 'MASTER':
+        pass
+    elif current_user.tipo_usuario == 'ARBITRO':
+        if current_user.colaborador_id:
+            colab = db.query(models.Colaborador).filter(models.Colaborador.codcola == current_user.colaborador_id).first()
+            if colab and colab.entidade_id is not None and evento.entidade_responsavel_id != colab.entidade_id:
+                raise HTTPException(status_code=403, detail="Árbitro não vinculado à entidade organizadora deste evento.")
+    elif current_user.tipo_usuario == 'ENTIDADE':
+        if evento.entidade_responsavel_id != current_user.entidade_id:
+            raise HTTPException(status_code=403, detail="Sua entidade não tem permissão para gerenciar as partidas deste evento.")
+    else:
+        raise HTTPException(status_code=403, detail="Acesso negado.")
 
     from routers.ranking import recalcular_ranking_db
     venc_id = dados.vencedor_id if (dados and dados.vencedor_id is not None) else vencedor_id
@@ -1152,7 +1185,7 @@ def atualizar_resultado(
 
     return {"mensagem": "Resultado atualizado com sucesso e ranking sincronizado.", "vencedor_id": venc_id, "status": "FINALIZADA"}
 
-@router.get("/partidas/{partida_id}/sumula-pdf", response_class=FileResponse)
+@router.get("/partidas/{partida_id}/sumula-pdf")
 def gerar_pdf_sumula_partida(partida_id: int, db: Session = Depends(get_db)):
     import json
     from datetime import datetime
@@ -1167,14 +1200,8 @@ def gerar_pdf_sumula_partida(partida_id: int, db: Session = Depends(get_db)):
     atl2 = partida.rel_atleta_2
     venc = partida.rel_vencedor
 
-    file_path = os.path.join(PDF_DIR, f"sumula_partida_{partida_id}.pdf")
-    if os.path.exists(file_path):
-        try:
-            os.remove(file_path)
-        except Exception:
-            pass
-
-    c = canvas.Canvas(file_path, pagesize=A4)
+    buffer = io.BytesIO()
+    c = canvas.Canvas(buffer, pagesize=A4)
     largura, altura = A4
 
     c.setFillColorRGB(0.08, 0.12, 0.25)
@@ -1302,11 +1329,14 @@ def gerar_pdf_sumula_partida(partida_id: int, db: Session = Depends(get_db)):
     c.drawString(340, 32, "Conferência de Súmula Eletrônica")
 
     c.save()
-    return FileResponse(
-        file_path,
+    buffer.seek(0)
+    return StreamingResponse(
+        buffer,
         media_type="application/pdf",
-        filename=f"Sumula_Luta_{partida_id}.pdf",
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"}
+        headers={
+            "Content-Disposition": f"attachment; filename=Sumula_Luta_{partida_id}.pdf",
+            "Cache-Control": "no-cache, no-store, must-revalidate"
+        }
     )
 
 def _calcular_categorias_elegiveis_atleta(atleta: models.Atleta, todas_categorias: list[models.Categoria]):
@@ -1384,11 +1414,21 @@ def listar_categorias_elegiveis(
     if not atleta:
         raise HTTPException(status_code=404, detail="Atleta não encontrado.")
 
+    if current_user.tipo_usuario == 'ATLETA' and atleta.codatl != current_user.atleta_id:
+        raise HTTPException(status_code=403, detail="Você só pode consultar suas próprias categorias elegíveis.")
+    elif current_user.tipo_usuario == 'ENTIDADE' and atleta.entidade_id != current_user.entidade_id:
+        raise HTTPException(status_code=403, detail="Sua entidade só pode consultar atletas filiados a ela.")
+    elif current_user.tipo_usuario not in ['MASTER', 'ENTIDADE', 'ATLETA']:
+        raise HTTPException(status_code=403, detail="Perfil sem permissão para consultar categorias elegíveis.")
+
     todas_categorias = db.query(models.Categoria).order_by(models.Categoria.peso_minimo.asc()).all()
     return _calcular_categorias_elegiveis_atleta(atleta, todas_categorias)
 
 @router.post("/{evento_id}/inscrever", response_model=schemas.InscricaoResponse)
 def inscrever_atleta(evento_id: int, inscricao: schemas.InscricaoCreate, db: Session = Depends(get_db), current_user: models.Usuario = Depends(get_current_user)):
+    if current_user.tipo_usuario not in ['MASTER', 'ENTIDADE', 'ATLETA']:
+        raise HTTPException(status_code=403, detail="Seu perfil não possui permissão para realizar inscrições em torneios.")
+
     evento = db.query(models.Evento).filter(models.Evento.codevent == evento_id).first()
     if not evento:
         raise HTTPException(status_code=404, detail="Evento não encontrado")
@@ -1458,7 +1498,11 @@ def inscrever_atleta(evento_id: int, inscricao: schemas.InscricaoCreate, db: Ses
     )
     db.add(novo_pagamento)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Este atleta já está inscrito neste evento")
     db.refresh(nova_inscricao)
     return nova_inscricao
 

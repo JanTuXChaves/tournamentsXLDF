@@ -284,8 +284,8 @@ const AdminFinanceiro = () => {
                                         <div style={{ fontWeight: 800, color: '#10b981', fontSize: '1rem' }}>
                                             {formatarMoeda(rep.valor_total)}
                                         </div>
-                                        {rep.comprovante_pix_url && (
-                                            <a href={rep.comprovante_pix_url} target="_blank" rel="noreferrer" style={{ fontSize: '0.75rem', color: 'var(--brand-primary)' }}>
+                                        {/^https?:\/\//i.test(rep.comprovante_pix_url || '') && (
+                                            <a href={rep.comprovante_pix_url} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.75rem', color: 'var(--brand-primary)' }}>
                                                 Ver Comprovante
                                             </a>
                                         )}

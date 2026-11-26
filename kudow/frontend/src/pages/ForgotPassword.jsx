@@ -47,8 +47,8 @@ const ForgotPassword = () => {
             return;
         }
 
-        if (newPassword.length < 6) {
-            setError('A senha deve ter pelo menos 6 caracteres.');
+        if (newPassword.length < 8) {
+            setError('A senha deve ter pelo menos 8 caracteres.');
             return;
         }
 
@@ -205,7 +205,8 @@ const ForgotPassword = () => {
                                     type="password"
                                     value={newPassword}
                                     onChange={(e) => setNewPassword(e.target.value)}
-                                    placeholder="Mínimo 6 caracteres"
+                                    placeholder="Mínimo 8 caracteres"
+                                    minLength={8}
                                     style={{
                                         width: '100%', padding: '0.8rem 1rem 0.8rem 2.5rem',
                                         backgroundColor: 'var(--bg-tertiary)', border: '1px solid var(--border-color)',

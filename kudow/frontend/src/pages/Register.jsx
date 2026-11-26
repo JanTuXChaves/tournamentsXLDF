@@ -28,51 +28,52 @@ const Register = () => {
         setSuccessMsg('');
         setLoading(true);
 
-        let perfilId = null;
         try {
-
-            if (tipoUsuario === 'ATLETA') {
-                if (!cpf) {
-                    setError('O CPF é obrigatório para cadastrar um atleta.');
-                    setLoading(false);
-                    return;
-                }
-
-                const atletaPayload = {
-                    nome,
-                    cpf,
-                    faixa: faixa || undefined,
-                    data_nascimento: dataNascimento || undefined,
-                    peso: peso ? parseFloat(peso) : undefined
-                };
-
-                const resAtleta = await api.post('/atletas/', atletaPayload);
-                perfilId = resAtleta.data.codatl;
-
-                if (foto) {
-                    const formData = new FormData();
-                    formData.append('file', foto);
-                    await api.post(`/atletas/${perfilId}/foto`, formData, {
-                        headers: { 'Content-Type': 'multipart/form-data' }
-                    });
-                }
-
-            } else if (tipoUsuario === 'ENTIDADE') {
-                const resEntidade = await api.post('/entidades/', {
-                    nome,
-                    telefone: telefone || undefined
-                });
-                perfilId = resEntidade.data.codenti;
+            if (password.length < 8) {
+                setError('A senha deve ter no mínimo 8 caracteres.');
+                setLoading(false);
+                return;
             }
 
-            await api.post('/auth/register', {
+            if (tipoUsuario === 'ATLETA' && !cpf) {
+                setError('O CPF é obrigatório para cadastrar um atleta.');
+                setLoading(false);
+                return;
+            }
+
+            const registerPayload = {
                 nome,
                 email,
                 password,
                 tipo_usuario: tipoUsuario,
-                atleta_id: tipoUsuario === 'ATLETA' ? perfilId : null,
-                entidade_id: tipoUsuario === 'ENTIDADE' ? perfilId : null
-            });
+                ...(tipoUsuario === 'ATLETA'
+                    ? {
+                        cpf,
+                        faixa: faixa || undefined,
+                        data_nascimento: dataNascimento || undefined,
+                        peso: peso ? parseFloat(peso) : undefined
+                    }
+                    : {
+                        telefone: telefone || undefined
+                    })
+            };
+
+            const resReg = await api.post('/auth/register', registerPayload);
+
+            if (tipoUsuario === 'ATLETA' && foto && resReg.data?.atleta_id && resReg.data?.access_token) {
+                try {
+                    const formData = new FormData();
+                    formData.append('file', foto);
+                    await api.post(`/atletas/${resReg.data.atleta_id}/foto`, formData, {
+                        headers: {
+                            'Content-Type': 'multipart/form-data',
+                            'Authorization': `Bearer ${resReg.data.access_token}`
+                        }
+                    });
+                } catch (fotoErr) {
+                    console.warn('Cadastro criado, mas não foi possível enviar a foto inicial:', fotoErr);
+                }
+            }
 
             setSuccessMsg('Cadastro realizado com sucesso! Redirecionando para login...');
 
@@ -82,15 +83,6 @@ const Register = () => {
 
         } catch (err) {
             console.error(err);
-
-            if (typeof perfilId !== 'undefined' && perfilId !== null) {
-                try {
-                    const endpoint = tipoUsuario === 'ATLETA' ? 'atletas' : 'entidades';
-                    await api.delete(`/${endpoint}/${perfilId}`);
-                } catch (cleanupErr) {
-                    console.error('Erro ao tentar limpar o perfil órfão:', cleanupErr);
-                }
-            }
 
             if (!err.response && err.message === 'Network Error') {
                 setError('Não foi possível conectar ao servidor. O sistema pode estar offline.');
@@ -327,14 +319,14 @@ const Register = () => {
                                 type="password"
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
-                                placeholder="Crie uma senha segura"
+                                placeholder="Mínimo 8 caracteres"
                                 style={{
                                     width: '100%', padding: '0.8rem 1rem 0.8rem 2.5rem',
                                     backgroundColor: 'var(--bg-tertiary)', border: '1px solid var(--border-color)',
                                     borderRadius: '0.5rem', color: 'var(--text-primary)', outline: 'none'
                                 }}
                                 required
-                                minLength={6}
+                                minLength={8}
                             />
                             <KeyRound size={16} style={{ position: 'absolute', left: '0.8rem', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)' }} />
                         </div>

@@ -8,8 +8,7 @@ const USER_ROLES = [
     { value: 'MASTER', label: 'Administrador Master' },
     { value: 'ENTIDADE', label: 'Entidade / Academia' },
     { value: 'ATLETA', label: 'Atleta' },
-    { value: 'ARBITRO', label: 'Árbitro' },
-    { value: 'TECNICO', label: 'Técnico' }
+    { value: 'ARBITRO', label: 'Árbitro' }
 ];
 
 const UsuariosList = () => {

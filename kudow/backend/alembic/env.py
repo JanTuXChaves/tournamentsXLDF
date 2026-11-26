@@ -22,6 +22,10 @@ target_metadata = models.Base.metadata
 # can be acquired:
 # my_important_option = config.get_main_option("my_important_option")
 # ... etc.
+import os
+db_url_env = os.getenv("DATABASE_URL")
+if db_url_env:
+    config.set_main_option("sqlalchemy.url", db_url_env)
 
 
 def run_migrations_offline() -> None:

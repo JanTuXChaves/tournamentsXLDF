@@ -11,6 +11,7 @@ const PlacarControle = () => {
     const partidaId = searchParams.get('partida_id');
 
     const [partida, setPartida] = useState(null);
+    const [loadingPartida, setLoadingPartida] = useState(true);
     const [pontosAka, setPontosAka] = useState(0);
     const [pontosShiro, setPontosShiro] = useState(0);
     const [punicoesAka, setPunicoesAka] = useState(0);
@@ -65,17 +66,25 @@ const PlacarControle = () => {
                     if (resPlacar.data.status_partida === 'GOLDEN_SCORE') setIsGoldenScore(true);
                     if (resPlacar.data.observacoes_arbitro) setObservacoesArbitro(resPlacar.data.observacoes_arbitro);
                 }
-            } catch {}
+            } catch {} finally {
+                setLoadingPartida(false);
+            }
         };
 
         carregarDadosIniciais();
 
         const token = localStorage.getItem('kudow_token') || '';
-        const wsUrl = `${WS_BASE_URL}/placar/ws/partidas/${partidaId}?token=${encodeURIComponent(token)}`;
+        const wsUrl = `${WS_BASE_URL}/placar/ws/partidas/${partidaId}`;
         let ws;
         try {
             ws = new WebSocket(wsUrl);
             socketRef.current = ws;
+
+            ws.onopen = () => {
+                if (token) {
+                    ws.send(JSON.stringify({ type: 'auth', token }));
+                }
+            };
 
             ws.onmessage = (event) => {
                 try {
@@ -462,10 +471,19 @@ const PlacarControle = () => {
         }
     };
 
+    if (loadingPartida && user?.tipo_usuario === 'ENTIDADE') {
+        return (
+            <div style={{ minHeight: '100vh', backgroundColor: 'var(--bg-primary)', color: 'var(--text-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                Carregando permissões da partida...
+            </div>
+        );
+    }
+
     const semPermissao = !user || user.tipo_usuario === 'ATLETA' || (
-        user.tipo_usuario === 'ENTIDADE' &&
-        partida &&
-        partida.evento_entidade_responsavel_id !== user.entidade_id
+        user.tipo_usuario === 'ENTIDADE' && (
+            !partida ||
+            partida.evento_entidade_responsavel_id !== user.entidade_id
+        )
     );
 
     if (semPermissao) {

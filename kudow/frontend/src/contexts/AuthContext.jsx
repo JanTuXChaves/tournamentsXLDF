@@ -23,6 +23,10 @@ export const AuthProvider = ({ children }) => {
         const token = localStorage.getItem('kudow_token');
         if (token) {
             const decoded = parseJwt(token);
+            if (!decoded || (decoded.exp && decoded.exp * 1000 <= Date.now())) {
+                localStorage.removeItem('kudow_token');
+                return null;
+            }
             return { token, ...decoded };
         }
         return null;

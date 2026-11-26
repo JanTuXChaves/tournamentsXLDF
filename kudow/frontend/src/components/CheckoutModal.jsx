@@ -1,10 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useContext } from 'react';
 import { X, QrCode, CreditCard, FileText, CheckCircle2, Copy, ExternalLink, ShieldCheck, Zap, AlertCircle, Clock } from 'lucide-react';
 import api from '../services/api';
+import { AuthContext } from '../contexts/AuthContext';
 
 const CheckoutModal = ({ isOpen, onClose, tipo, itemId, titulo, valor, onPaymentSuccess }) => {
     if (!isOpen) return null;
 
+    const { user } = useContext(AuthContext) || {};
     const [activeTab, setActiveTab] = useState('pix');
     const [loading, setLoading] = useState(false);
     const [paymentData, setPaymentData] = useState(null);
@@ -311,11 +313,10 @@ const CheckoutModal = ({ isOpen, onClose, tipo, itemId, titulo, valor, onPayment
                                                         style={{ width: '100%', height: '100%' }}
                                                     />
                                                 ) : (
-                                                    <img
-                                                        src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(paymentData?.qr_code_pix || 'PIX_KUDOW')}`}
-                                                        alt="QR Code PIX"
-                                                        style={{ width: '100%', height: '100%' }}
-                                                    />
+                                                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', width: '100%', height: '100%', color: '#475569', padding: '0.5rem', textAlign: 'center' }}>
+                                                        <QrCode size={56} />
+                                                        <span style={{ fontSize: '0.7rem', marginTop: '0.35rem', fontWeight: 600 }}>Use o Copia e Cola</span>
+                                                    </div>
                                                 )}
                                             </div>
 
@@ -484,7 +485,7 @@ const CheckoutModal = ({ isOpen, onClose, tipo, itemId, titulo, valor, onPayment
                                                 </div>
                                             </div>
 
-                                            {paymentData?.boleto_pdf_url && (
+                                            {/^https?:\/\//i.test(paymentData?.boleto_pdf_url || '') && (
                                                 <a
                                                     href={paymentData.boleto_pdf_url}
                                                     target="_blank"
@@ -517,27 +518,29 @@ const CheckoutModal = ({ isOpen, onClose, tipo, itemId, titulo, valor, onPayment
                                 🔒 Ambiente Seguro Mercado Pago
                             </div>
 
-                            <button
-                                type="button"
-                                onClick={handleSimularPagamento}
-                                disabled={simulating || isPaid}
-                                style={{
-                                    background: 'rgba(59, 130, 246, 0.1)',
-                                    border: '1px solid rgba(59, 130, 246, 0.3)',
-                                    color: '#3b82f6',
-                                    borderRadius: '6px',
-                                    padding: '4px 10px',
-                                    fontSize: '0.75rem',
-                                    cursor: 'pointer',
-                                    fontWeight: 600,
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: '0.3rem'
-                                }}
-                                title="Aprova o pagamento imediatamente em ambiente de desenvolvimento"
-                            >
-                                <Zap size={12} /> {simulating ? 'Aprovando...' : '⚡ Simular Aprovação no Banco (Sandbox)'}
-                            </button>
+                            {(import.meta.env.DEV || user?.tipo_usuario === 'MASTER') && (
+                                <button
+                                    type="button"
+                                    onClick={handleSimularPagamento}
+                                    disabled={simulating || isPaid}
+                                    style={{
+                                        background: 'rgba(59, 130, 246, 0.1)',
+                                        border: '1px solid rgba(59, 130, 246, 0.3)',
+                                        color: '#3b82f6',
+                                        borderRadius: '6px',
+                                        padding: '4px 10px',
+                                        fontSize: '0.75rem',
+                                        cursor: 'pointer',
+                                        fontWeight: 600,
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: '0.3rem'
+                                    }}
+                                    title="Aprova o pagamento imediatamente em ambiente de desenvolvimento"
+                                >
+                                    <Zap size={12} /> {simulating ? 'Aprovando...' : '⚡ Simular Aprovação no Banco (Sandbox)'}
+                                </button>
+                            )}
                         </div>
                     </>
                 )}

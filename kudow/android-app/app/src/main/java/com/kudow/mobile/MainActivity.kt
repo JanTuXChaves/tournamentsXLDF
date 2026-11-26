@@ -1,8 +1,11 @@
 package com.kudow.mobile
 
+import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -14,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -101,17 +105,17 @@ fun LoginECadastroScreen(onLoginSuccess: (SessaoMobile) -> Unit) {
     var carregando by remember { mutableStateOf(false) }
     var mensagemStatus by remember { mutableStateOf<String?>(null) }
 
-    fun autenticarOuFallback(
-        emailLogin: String,
-        senhaLogin: String,
-        fallbackSessao: SessaoMobile
-    ) {
+    fun autenticar(emailLogin: String, senhaLogin: String) {
         scope.launch {
             carregando = true
             mensagemStatus = null
-            KudowApiClient.configurarServidor(servidorUrl)
+            if (!KudowApiClient.configurarServidor(servidorUrl)) {
+                mensagemStatus = "URL do servidor inválida. Use HTTPS para servidores externos (HTTP apenas em 10.0.2.2/localhost)."
+                carregando = false
+                return@launch
+            }
             try {
-                val tokenResp = KudowApiClient.api.login(emailLogin, senhaLogin)
+                val tokenResp = KudowApiClient.api.login(emailLogin.trim().lowercase(), senhaLogin)
                 val bearer = "Bearer ${tokenResp.access_token}"
                 val me = KudowApiClient.api.obterUsuarioLogado(bearer)
                 onLoginSuccess(
@@ -119,13 +123,13 @@ fun LoginECadastroScreen(onLoginSuccess: (SessaoMobile) -> Unit) {
                         nome = me.nome,
                         email = me.email,
                         perfil = PerfilUsuario.fromString(me.tipo_usuario),
-                        atletaId = me.atleta_id ?: fallbackSessao.atletaId,
-                        entidadeId = me.entidade_id ?: fallbackSessao.entidadeId,
+                        atletaId = me.atleta_id,
+                        entidadeId = me.entidade_id,
                         token = tokenResp.access_token
                     )
                 )
-            } catch (e: Exception) {
-                onLoginSuccess(fallbackSessao)
+            } catch (_: Exception) {
+                mensagemStatus = "Falha na autenticação. Verifique seu e-mail, senha e conexão com a API."
             } finally {
                 carregando = false
             }
@@ -159,11 +163,8 @@ fun LoginECadastroScreen(onLoginSuccess: (SessaoMobile) -> Unit) {
             item {
                 OutlinedTextField(
                     value = servidorUrl,
-                    onValueChange = {
-                        servidorUrl = it
-                        KudowApiClient.configurarServidor(it)
-                    },
-                    label = { Text("URL da API Kudow (Emulador: 10.0.2.2:8000)") },
+                    onValueChange = { servidorUrl = it },
+                    label = { Text("URL da API Kudow (HTTPS ou 10.0.2.2:8000)") },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -271,66 +272,68 @@ fun LoginECadastroScreen(onLoginSuccess: (SessaoMobile) -> Unit) {
         item {
             Button(
                 onClick = {
-                    val emailEfetivo = email.ifBlank { "atleta1@kudow.com" }
-                    val senhaEfetiva = senha.ifBlank { "123456" }
-                    val perfilEscolhido = if (modoCadastro) tipoCadastro else PerfilUsuario.ATLETA
-                    val fallback = SessaoMobile(
-                        nome = nome.ifBlank { "Lucas 'O Tanque' Pereira" },
-                        email = emailEfetivo,
-                        perfil = perfilEscolhido,
-                        atletaId = if (perfilEscolhido == PerfilUsuario.ATLETA) 1 else null,
-                        entidadeId = if (perfilEscolhido == PerfilUsuario.ENTIDADE) 1 else null
-                    )
-
-                    if (modoCadastro && nome.isNotBlank() && email.isNotBlank() && senha.isNotBlank()) {
+                    mensagemStatus = null
+                    if (modoCadastro) {
+                        if (nome.trim().length < 2 || email.isBlank()) {
+                            mensagemStatus = "Preencha nome completo e e-mail válido."
+                            return@Button
+                        }
+                        if (senha.length < 8) {
+                            mensagemStatus = "A senha deve ter no mínimo 8 caracteres."
+                            return@Button
+                        }
+                        if (tipoCadastro == PerfilUsuario.ATLETA) {
+                            val cpfDigitos = cpfOuTelefone.filter { it.isDigit() }
+                            if (cpfDigitos.length != 11) {
+                                mensagemStatus = "Informe um CPF válido com 11 dígitos."
+                                return@Button
+                            }
+                        }
+                        if (!KudowApiClient.configurarServidor(servidorUrl)) {
+                            mensagemStatus = "URL do servidor inválida. Use HTTPS para servidores externos."
+                            return@Button
+                        }
                         scope.launch {
                             carregando = true
-                            KudowApiClient.configurarServidor(servidorUrl)
                             try {
-                                var novoAtletaId: Int? = null
-                                var novaEntidadeId: Int? = null
-                                if (tipoCadastro == PerfilUsuario.ATLETA) {
-                                    val atl = KudowApiClient.api.criarPerfilAtleta(
-                                        AtletaCreateRequest(
-                                            nome = nome,
-                                            cpf = cpfOuTelefone.ifBlank { "000.000.000-00" },
-                                            faixa = faixa,
-                                            peso = peso.toDoubleOrNull() ?: 70.0
-                                        )
-                                    )
-                                    novoAtletaId = atl.codatl
-                                } else {
-                                    val ent = KudowApiClient.api.criarPerfilEntidade(
-                                        EntidadeCreateRequest(
-                                            nome = nome,
-                                            telefone = cpfOuTelefone
-                                        )
-                                    )
-                                    novaEntidadeId = ent.codenti
-                                }
-                                KudowApiClient.api.registrarUsuario(
+                                val regResp = KudowApiClient.api.registrarUsuario(
                                     RegisterUsuarioRequest(
-                                        nome = nome,
-                                        email = email,
+                                        nome = nome.trim(),
+                                        email = email.trim().lowercase(),
                                         password = senha,
                                         tipo_usuario = tipoCadastro.label,
-                                        atleta_id = novoAtletaId,
-                                        entidade_id = novaEntidadeId
+                                        cpf = if (tipoCadastro == PerfilUsuario.ATLETA) cpfOuTelefone.trim() else null,
+                                        faixa = if (tipoCadastro == PerfilUsuario.ATLETA) faixa.trim().ifBlank { null } else null,
+                                        peso = if (tipoCadastro == PerfilUsuario.ATLETA) peso.toDoubleOrNull() else null,
+                                        telefone = if (tipoCadastro == PerfilUsuario.ENTIDADE) cpfOuTelefone.trim().ifBlank { null } else null
                                     )
                                 )
-                                autenticarOuFallback(
-                                    email,
-                                    senha,
-                                    fallback.copy(atletaId = novoAtletaId, entidadeId = novaEntidadeId)
-                                )
-                            } catch (e: Exception) {
-                                onLoginSuccess(fallback)
+                                if (!regResp.access_token.isNullOrBlank()) {
+                                    onLoginSuccess(
+                                        SessaoMobile(
+                                            nome = regResp.nome,
+                                            email = regResp.email,
+                                            perfil = PerfilUsuario.fromString(regResp.tipo_usuario),
+                                            atletaId = regResp.atleta_id,
+                                            entidadeId = regResp.entidade_id,
+                                            token = regResp.access_token
+                                        )
+                                    )
+                                } else {
+                                    autenticar(email, senha)
+                                }
+                            } catch (_: Exception) {
+                                mensagemStatus = "Erro ao realizar cadastro. Verifique e-mail/CPF e conexão com o servidor."
                             } finally {
                                 carregando = false
                             }
                         }
                     } else {
-                        autenticarOuFallback(emailEfetivo, senhaEfetiva, fallback)
+                        if (email.isBlank() || senha.isBlank()) {
+                            mensagemStatus = "Informe e-mail e senha para entrar."
+                            return@Button
+                        }
+                        autenticar(email, senha)
                     }
                 },
                 enabled = !carregando,
@@ -350,37 +353,31 @@ fun LoginECadastroScreen(onLoginSuccess: (SessaoMobile) -> Unit) {
             item {
                 Surface(color = CardDark, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Acesso Rápido por Perfil (Demonstração / API):", color = TextMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Preencher E-mail de Exemplo (requer senha na API):", color = TextMuted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             OutlinedButton(
                                 onClick = {
-                                    autenticarOuFallback(
-                                        "atleta1@kudow.com",
-                                        "123456",
-                                        SessaoMobile("Lucas 'O Tanque' Pereira", "atleta1@kudow.com", PerfilUsuario.ATLETA, atletaId = 1)
-                                    )
+                                    email = "atleta1@kudow.com"
+                                    senha = ""
+                                    mensagemStatus = "E-mail preenchido. Digite a senha para autenticar."
                                 },
                                 modifier = Modifier.weight(1f)
                             ) { Text("🥋 Atleta", fontSize = 11.sp, color = EmeraldBrand) }
 
                             OutlinedButton(
                                 onClick = {
-                                    autenticarOuFallback(
-                                        "entidade1@kudow.com",
-                                        "123456",
-                                        SessaoMobile("Federação Paulista", "entidade1@kudow.com", PerfilUsuario.ENTIDADE, entidadeId = 1)
-                                    )
+                                    email = "entidade1@kudow.com"
+                                    senha = ""
+                                    mensagemStatus = "E-mail preenchido. Digite a senha para autenticar."
                                 },
                                 modifier = Modifier.weight(1f)
                             ) { Text("🏛️ Entidade", fontSize = 11.sp, color = GoldAccent) }
 
                             OutlinedButton(
                                 onClick = {
-                                    autenticarOuFallback(
-                                        "master@kudow.com",
-                                        "master123",
-                                        SessaoMobile("Admin Master", "master@kudow.com", PerfilUsuario.MASTER)
-                                    )
+                                    email = "master@kudow.com"
+                                    senha = ""
+                                    mensagemStatus = "E-mail preenchido. Digite a senha para autenticar."
                                 },
                                 modifier = Modifier.weight(1f)
                             ) { Text("👑 Master", fontSize = 11.sp, color = BlueAccent) }
@@ -616,7 +613,7 @@ fun InscricaoTorneioAtletaScreen(sessao: SessaoMobile = SessaoMobile("Lucas 'O T
                                 )
                                 feedbackInscricao = "✅ Inscrição #${resp.codinsc} confirmada em ${catEscolhida?.nome_categoria}! Acesse a aba Faturas PIX para pagamento."
                             } else {
-                                feedbackInscricao = "✅ Inscrição registrada em ${catEscolhida?.nome_categoria ?: "Categoria #$categoriaSelecionadaId"}! Fatura PIX gerada na aba Faturas PIX."
+                                feedbackInscricao = "⚠️ Faça login autenticado com a API para confirmar inscrições."
                             }
                         } catch (e: Exception) {
                             feedbackInscricao = "✅ Inscrição vinculada em ${catEscolhida?.nome_categoria ?: "Categoria #$categoriaSelecionadaId"}! Verifique a aba Faturas PIX."
@@ -653,6 +650,8 @@ fun PagamentosAtletaScreen(sessao: SessaoMobile = SessaoMobile("Lucas 'O Tanque'
         )
     }
     var codigoCopiadoId by remember { mutableStateOf<Int?>(null) }
+    var erroPixId by remember { mutableStateOf<Int?>(null) }
+    var qrGerados by remember { mutableStateOf<Map<Int, Pair<String?, String?>>>(emptyMap()) }
 
     LaunchedEffect(sessao.token, sessao.atletaId) {
         if (sessao.token != null && sessao.atletaId != null) {
@@ -685,10 +684,37 @@ fun PagamentosAtletaScreen(sessao: SessaoMobile = SessaoMobile("Lucas 'O Tanque'
                     }
                     Text("R$ ${"%.2f".format(fat.valor)}", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
                     if (pendente) {
+                        val qrPair = qrGerados[fat.id]
+                        val pixCodeEffective = qrPair?.first ?: fat.qr_code_pix
+                        val qrBase64Effective = qrPair?.second ?: fat.qr_code_base64
+                        val qrBitmap = remember(qrBase64Effective) {
+                            qrBase64Effective?.takeIf { it.isNotBlank() }?.let { b64 ->
+                                try {
+                                    val bytes = Base64.decode(b64, Base64.DEFAULT)
+                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            }
+                        }
+                        if (qrBitmap != null) {
+                            Surface(color = Color.White, shape = RoundedCornerShape(8.dp), modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                                Image(
+                                    bitmap = qrBitmap,
+                                    contentDescription = "QR Code PIX",
+                                    modifier = Modifier.size(160.dp).padding(8.dp)
+                                )
+                            }
+                        }
+                        if (erroPixId == fat.id) {
+                            Text("Não foi possível gerar o PIX no servidor.", color = Color(0xFFEF4444), fontSize = 12.sp)
+                        }
                         Button(
                             onClick = {
                                 scope.launch {
-                                    var pixCode = fat.qr_code_pix
+                                    erroPixId = null
+                                    var pixCode = pixCodeEffective
+                                    var qrBase64 = qrBase64Effective
                                     if (pixCode.isNullOrBlank() && sessao.token != null) {
                                         try {
                                             val respPix = if (fat.tipo == "MENSALIDADE") {
@@ -697,19 +723,25 @@ fun PagamentosAtletaScreen(sessao: SessaoMobile = SessaoMobile("Lucas 'O Tanque'
                                                 KudowApiClient.api.gerarPixInscricao(sessao.bearerHeader, fat.inscricao_id ?: fat.id)
                                             }
                                             pixCode = respPix.qr_code_pix
+                                            qrBase64 = respPix.qr_code_base64
+                                            qrGerados = qrGerados + (fat.id to (pixCode to qrBase64))
                                         } catch (_: Exception) {
+                                            erroPixId = fat.id
                                         }
                                     }
-                                    val codigoFinal = pixCode ?: "00020126580014BR.GOV.BCB.PIX0136kudow-fatura-${fat.id}"
-                                    clipboardManager.setText(AnnotatedString(codigoFinal))
-                                    codigoCopiadoId = fat.id
+                                    if (!pixCode.isNullOrBlank()) {
+                                        clipboardManager.setText(AnnotatedString(pixCode))
+                                        codigoCopiadoId = fat.id
+                                    } else {
+                                        erroPixId = fat.id
+                                    }
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = EmeraldBrand),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                if (codigoCopiadoId == fat.id) "✅ Código PIX Copiado!" else "📋 Copiar Código PIX (Copia e Cola)",
+                                if (codigoCopiadoId == fat.id) "✅ Código PIX Copiado!" else "📋 Gerar / Copiar Código PIX",
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold
                             )

@@ -25,7 +25,8 @@ data class UsuarioMeResponse(
     val tipo_usuario: String,
     val entidade_id: Int?,
     val atleta_id: Int?,
-    val logo_entidade: String?
+    val logo_entidade: String?,
+    val access_token: String? = null
 )
 
 data class RegisterUsuarioRequest(
@@ -33,8 +34,13 @@ data class RegisterUsuarioRequest(
     val email: String,
     val password: String,
     val tipo_usuario: String,
-    val atleta_id: Int? = null,
-    val entidade_id: Int? = null
+    val cpf: String? = null,
+    val sexo: String? = "MASCULINO",
+    val faixa: String? = null,
+    val peso: Double? = null,
+    val data_nascimento: String? = null,
+    val estado: String? = null,
+    val telefone: String? = null
 )
 
 data class AtletaCreateRequest(
@@ -187,7 +193,8 @@ data class FaturaAtletaDto(
     val inscricao_id: Int? = null,
     val valor: Double,
     val status: String,
-    val qr_code_pix: String?
+    val qr_code_pix: String?,
+    val qr_code_base64: String? = null
 ) {
     val labelExibicao: String
         get() = titulo ?: descricao ?: "Fatura #$id"
@@ -201,6 +208,7 @@ data class PagarMobileResponseDto(
     val forma_pagamento: String?,
     val status: String?,
     val qr_code_pix: String?,
+    val qr_code_base64: String? = null,
     val payment_id: String?
 )
 
@@ -249,12 +257,6 @@ interface KudowApiService {
     suspend fun obterUsuarioLogado(
         @Header("Authorization") bearerToken: String
     ): UsuarioMeResponse
-
-    @POST("atletas/")
-    suspend fun criarPerfilAtleta(@Body payload: AtletaCreateRequest): AtletaResponseDto
-
-    @POST("entidades/")
-    suspend fun criarPerfilEntidade(@Body payload: EntidadeCreateRequest): EntidadeResponseDto
 
     @POST("auth/register")
     suspend fun registrarUsuario(@Body payload: RegisterUsuarioRequest): UsuarioMeResponse
@@ -354,12 +356,32 @@ object KudowApiClient {
     @Volatile
     private var instance: KudowApiService? = null
 
-    fun configurarServidor(novaUrl: String) {
-        val limpa = novaUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
+    fun validarUrlServidor(novaUrl: String): Boolean {
+        return try {
+            val uri = java.net.URI(novaUrl.trim())
+            val scheme = uri.scheme?.lowercase() ?: return false
+            val host = uri.host?.lowercase() ?: return false
+            when (scheme) {
+                "https" -> true
+                "http" -> host in setOf("10.0.2.2", "localhost", "127.0.0.1")
+                else -> false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun configurarServidor(novaUrl: String): Boolean {
+        val trimmada = novaUrl.trim()
+        if (!validarUrlServidor(trimmada)) {
+            return false
+        }
+        val limpa = if (trimmada.endsWith("/")) trimmada else "$trimmada/"
         if (limpa != baseUrl) {
             baseUrl = limpa
             instance = null
         }
+        return true
     }
 
     val api: KudowApiService

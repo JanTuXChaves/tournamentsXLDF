@@ -17,8 +17,8 @@ const ForcePasswordChange = () => {
         e.preventDefault();
         setError('');
 
-        if (password.length < 6) {
-            setError('A nova senha deve ter no mínimo 6 caracteres.');
+        if (password.length < 8) {
+            setError('A nova senha deve ter no mínimo 8 caracteres.');
             return;
         }
 
@@ -72,7 +72,8 @@ const ForcePasswordChange = () => {
                                 required
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
-                                placeholder="Mínimo 6 caracteres"
+                                placeholder="Mínimo 8 caracteres"
+                                minLength={8}
                                 style={{ width: '100%', padding: '0.75rem 1rem 0.75rem 2.8rem', borderRadius: '0.5rem', border: '1px solid var(--border-color)', backgroundColor: 'var(--bg-primary)', color: 'var(--text-primary)' }}
                             />
                         </div>

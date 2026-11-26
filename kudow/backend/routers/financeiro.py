@@ -1,53 +1,91 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query, Body, Request
-from sqlalchemy.orm import Session
-from typing import List, Optional, Dict, Any
-from datetime import datetime, date
-from pydantic import BaseModel
-import os
-import hmac
-import hashlib
 import calendar
+import hashlib
+import hmac
+import os
+import re
+from datetime import date, datetime, timezone
+from typing import Optional
 
-from database import get_db
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
 import models
+from database import get_db
 from dependencies import get_current_user
+from schemas import validate_safe_http_url
 from services.mercadopago_service import (
     calcular_taxas,
-    criar_pagamento_pix,
-    criar_pagamento_cartao,
+    consultar_pagamento_mp,
     criar_pagamento_boleto,
-    consultar_pagamento_mp
+    criar_pagamento_cartao,
+    criar_pagamento_pix,
 )
 
 router = APIRouter(prefix="/financeiro", tags=["Financeiro & Repasses"])
 
+WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS = 300
+
+
 class PagarRequest(BaseModel):
     metodo: str = "PIX"
     card_token: Optional[str] = None
-    installments: Optional[int] = 1
+    installments: Optional[int] = Field(default=1, ge=1, le=12)
     payment_method_id: Optional[str] = "visa"
     card_holder_cpf: Optional[str] = None
     card_holder_name: Optional[str] = None
     payer_cpf: Optional[str] = None
 
+
 class DadosBancariosRequest(BaseModel):
-    chave_pix_repasse: str
-    tipo_chave_pix_repasse: str
-    titular_conta_repasse: str
-    valor_mensalidade_padrao: Optional[float] = 120.00
-    dia_vencimento_mensalidade: Optional[int] = 10
+    chave_pix_repasse: str = Field(min_length=3, max_length=100)
+    tipo_chave_pix_repasse: str = Field(min_length=2, max_length=20)
+    titular_conta_repasse: str = Field(min_length=2, max_length=150)
+    valor_mensalidade_padrao: Optional[float] = Field(default=120.00, gt=0, le=50000)
+    dia_vencimento_mensalidade: Optional[int] = Field(default=10, ge=1, le=31)
+
 
 class GerarMensalidadesLoteRequest(BaseModel):
     mes_referencia: str
-    valor: Optional[float] = None
-    dia_vencimento: Optional[int] = None
+    valor: Optional[float] = Field(default=None, gt=0, le=50000)
+    dia_vencimento: Optional[int] = Field(default=None, ge=1, le=31)
+
+    @field_validator("mes_referencia")
+    @classmethod
+    def check_mes_referencia(cls, v: str) -> str:
+        val = v.strip()
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", val):
+            raise ValueError("Mês de referência inválido. Utilize o formato AAAA-MM.")
+        return val
+
 
 class ExecutarRepasseRequest(BaseModel):
     entidade_id: int
-    valor_total: float
-    chave_pix_utilizada: str
+    valor_total: Optional[float] = Field(default=None, gt=0)
+    chave_pix_utilizada: str = Field(min_length=3, max_length=100)
     comprovante_pix_url: Optional[str] = None
     observacoes: Optional[str] = None
+
+    @field_validator("comprovante_pix_url")
+    @classmethod
+    def check_comprovante_url(cls, v: Optional[str]) -> Optional[str]:
+        return validate_safe_http_url(v)
+
+
+def _verificar_permissao_cobranca(
+    current_user: models.Usuario,
+    atleta_id: Optional[int],
+    entidade_id_dona: Optional[int],
+) -> None:
+    if current_user.tipo_usuario == "MASTER":
+        return
+    if current_user.tipo_usuario == "ATLETA" and current_user.atleta_id == atleta_id:
+        return
+    if current_user.tipo_usuario == "ENTIDADE" and entidade_id_dona is not None and current_user.entidade_id == entidade_id_dona:
+        return
+    raise HTTPException(status_code=403, detail="Você não tem permissão para acessar ou pagar esta cobrança.")
+
 
 @router.post("/mensalidades/{mensalidade_id}/pagar")
 def pagar_mensalidade(
@@ -59,6 +97,8 @@ def pagar_mensalidade(
     mensalidade = db.query(models.MensalidadeAtleta).filter(models.MensalidadeAtleta.id == mensalidade_id).first()
     if not mensalidade:
         raise HTTPException(status_code=404, detail="Mensalidade não encontrada")
+
+    _verificar_permissao_cobranca(current_user, mensalidade.atleta_id, mensalidade.entidade_id)
 
     if mensalidade.status_pagamento == "PAGO":
         return {"mensagem": "Esta mensalidade já está quitada!", "status": "PAGO"}
@@ -90,7 +130,7 @@ def pagar_mensalidade(
             metadata=metadata
         )
         if not res_mp.get("success"):
-            raise HTTPException(status_code=400, detail="Erro ao gerar cobrança PIX no Mercado Pago.")
+            raise HTTPException(status_code=502, detail=res_mp.get("message") or "Erro ao gerar cobrança PIX no Mercado Pago.")
 
         mensalidade.forma_pagamento = "PIX"
         mensalidade.mp_payment_id = res_mp.get("payment_id")
@@ -156,6 +196,9 @@ def pagar_mensalidade(
             payer_cpf=payer_cpf,
             metadata=metadata
         )
+        if not res_mp.get("success"):
+            raise HTTPException(status_code=502, detail=res_mp.get("message") or "Erro ao gerar boleto no Mercado Pago.")
+
         mensalidade.forma_pagamento = "BOLETO"
         mensalidade.mp_payment_id = res_mp.get("payment_id")
         mensalidade.boleto_linha_digitavel = res_mp.get("boleto_linha_digitavel")
@@ -174,6 +217,7 @@ def pagar_mensalidade(
     else:
         raise HTTPException(status_code=400, detail="Método de pagamento inválido. Use PIX, CARTAO_CREDITO ou BOLETO.")
 
+
 @router.post("/inscricoes/{inscricao_id}/pagar")
 def pagar_inscricao_torneio(
     inscricao_id: int,
@@ -187,9 +231,15 @@ def pagar_inscricao_torneio(
 
     evento = db.query(models.Evento).filter(models.Evento.codevent == inscricao.evento_id).first()
     atleta = db.query(models.Atleta).filter(models.Atleta.codatl == inscricao.atleta_id).first()
+
+    entidade_dona = atleta.entidade_id if atleta else None
+    if current_user.tipo_usuario == "ENTIDADE" and evento and evento.entidade_responsavel_id == current_user.entidade_id:
+        entidade_dona = current_user.entidade_id
+    _verificar_permissao_cobranca(current_user, inscricao.atleta_id, entidade_dona)
+
     usuario_atleta = db.query(models.Usuario).filter(models.Usuario.atleta_id == atleta.codatl).first() if atleta else None
 
-    valor_bruto = float(evento.valor_inscricao or 80.00) if evento else 80.00
+    valor_bruto = float(evento.valor_inscricao if (evento and evento.valor_inscricao is not None) else 80.00)
     taxas = calcular_taxas(db, valor_bruto, "INSCRICAO_TORNEIO")
 
     pagamento = db.query(models.Pagamento).filter(models.Pagamento.inscricao_id == inscricao_id).first()
@@ -209,12 +259,11 @@ def pagar_inscricao_torneio(
         db.add(pagamento)
         db.flush()
     else:
+        if pagamento.status == "PAGO":
+            return {"mensagem": "Taxa de inscrição já está quitada!", "status": "PAGO"}
         pagamento.valor_bruto = valor_bruto
         pagamento.taxa_kudow = taxas["taxa_kudow"]
         pagamento.valor_liquido_entidade = taxas["valor_liquido_entidade"]
-
-    if pagamento.status == "PAGO":
-        return {"mensagem": "Taxa de inscrição já está quitada!", "status": "PAGO"}
 
     payer_email = usuario_atleta.email if usuario_atleta else "atleta@kudow.com.br"
     payer_nome = atleta.nome if atleta else "Atleta Kudow"
@@ -233,6 +282,9 @@ def pagar_inscricao_torneio(
             payer_cpf=payer_cpf,
             metadata=metadata
         )
+        if not res_mp.get("success"):
+            raise HTTPException(status_code=502, detail=res_mp.get("message") or "Erro ao gerar cobrança PIX no Mercado Pago.")
+
         pagamento.forma_pagamento = "PIX"
         pagamento.mp_payment_id = res_mp.get("payment_id")
         pagamento.qr_code_pix = res_mp.get("qr_code_pix")
@@ -296,6 +348,9 @@ def pagar_inscricao_torneio(
             payer_cpf=payer_cpf,
             metadata=metadata
         )
+        if not res_mp.get("success"):
+            raise HTTPException(status_code=502, detail=res_mp.get("message") or "Erro ao gerar boleto no Mercado Pago.")
+
         pagamento.forma_pagamento = "BOLETO"
         pagamento.mp_payment_id = res_mp.get("payment_id")
         pagamento.boleto_linha_digitavel = res_mp.get("boleto_linha_digitavel")
@@ -311,12 +366,22 @@ def pagar_inscricao_torneio(
             "boleto_pdf_url": res_mp.get("boleto_pdf_url")
         }
 
+    else:
+        raise HTTPException(status_code=400, detail="Método de pagamento inválido. Use PIX, CARTAO_CREDITO ou BOLETO.")
+
+
 @router.get("/status/{tipo}/{item_id}")
-def verificar_status_pagamento(tipo: str, item_id: int, db: Session = Depends(get_db)):
+def verificar_status_pagamento(
+    tipo: str,
+    item_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.Usuario = Depends(get_current_user)
+):
     if tipo.lower() == "mensalidade":
         m = db.query(models.MensalidadeAtleta).filter(models.MensalidadeAtleta.id == item_id).first()
         if not m:
             raise HTTPException(status_code=404, detail="Mensalidade não encontrada")
+        _verificar_permissao_cobranca(current_user, m.atleta_id, m.entidade_id)
         return {
             "status": m.status_pagamento,
             "pago": m.status_pagamento == "PAGO",
@@ -327,12 +392,17 @@ def verificar_status_pagamento(tipo: str, item_id: int, db: Session = Depends(ge
         p = db.query(models.Pagamento).filter(models.Pagamento.inscricao_id == item_id).first()
         if not p:
             raise HTTPException(status_code=404, detail="Pagamento da inscrição não encontrado")
+        atleta = db.query(models.Atleta).filter(models.Atleta.codatl == p.atleta_id).first() if p.atleta_id else None
+        evento = db.query(models.Evento).filter(models.Evento.codevent == p.evento_id).first() if p.evento_id else None
+        ent_dona = evento.entidade_responsavel_id if (evento and current_user.entidade_id == evento.entidade_responsavel_id) else (atleta.entidade_id if atleta else None)
+        _verificar_permissao_cobranca(current_user, p.atleta_id, ent_dona)
         return {
             "status": p.status,
             "pago": p.status == "PAGO",
             "data_pagamento": p.pago_em,
             "forma_pagamento": p.forma_pagamento
         }
+
 
 @router.post("/simular-pagamento-teste/{tipo}/{item_id}")
 def simular_pagamento_teste(
@@ -351,10 +421,7 @@ def simular_pagamento_teste(
         m = db.query(models.MensalidadeAtleta).filter(models.MensalidadeAtleta.id == item_id).first()
         if not m:
             raise HTTPException(status_code=404, detail="Mensalidade não encontrada")
-        if current_user.tipo_usuario == "ATLETA" and current_user.atleta_id != m.atleta_id:
-            raise HTTPException(status_code=403, detail="Você só pode simular pagamento de suas próprias faturas.")
-        if current_user.tipo_usuario == "ENTIDADE" and current_user.entidade_id != m.entidade_id:
-            raise HTTPException(status_code=403, detail="Acesso negado a esta mensalidade.")
+        _verificar_permissao_cobranca(current_user, m.atleta_id, m.entidade_id)
         m.status_pagamento = "PAGO"
         m.data_pagamento = datetime.now()
         m.mp_status_detail = "accredited"
@@ -364,8 +431,10 @@ def simular_pagamento_teste(
         p = db.query(models.Pagamento).filter(models.Pagamento.inscricao_id == item_id).first()
         if not p:
             raise HTTPException(status_code=404, detail="Inscrição não encontrada")
-        if current_user.tipo_usuario == "ATLETA" and current_user.atleta_id != p.atleta_id:
-            raise HTTPException(status_code=403, detail="Você só pode simular pagamento de suas próprias inscrições.")
+        atleta = db.query(models.Atleta).filter(models.Atleta.codatl == p.atleta_id).first() if p.atleta_id else None
+        evento = db.query(models.Evento).filter(models.Evento.codevent == p.evento_id).first() if p.evento_id else None
+        ent_dona = evento.entidade_responsavel_id if (evento and current_user.entidade_id == evento.entidade_responsavel_id) else (atleta.entidade_id if atleta else None)
+        _verificar_permissao_cobranca(current_user, p.atleta_id, ent_dona)
         p.status = "PAGO"
         p.pago_em = datetime.now()
         p.mp_status_detail = "accredited"
@@ -375,30 +444,59 @@ def simular_pagamento_teste(
         db.commit()
         return {"mensagem": "Pagamento da taxa do torneio simulado com sucesso!", "status": "PAGO"}
 
+
 @router.post("/webhooks/mercadopago")
 async def webhook_mercadopago(request: Request, db: Session = Depends(get_db)):
     try:
         body = await request.json()
-    except:
+        if not isinstance(body, dict):
+            body = {}
+    except Exception:
         body = {}
 
     topic = request.query_params.get("topic") or body.get("type")
-    resource_id = request.query_params.get("id") or (body.get("data", {}).get("id"))
+    raw_resource_id = request.query_params.get("id") or (body.get("data", {}).get("id") if isinstance(body.get("data"), dict) else None)
+    resource_id = str(raw_resource_id).strip() if raw_resource_id is not None else ""
 
-    mp_webhook_secret = os.getenv("MP_WEBHOOK_SECRET")
+    is_prod = os.getenv("ENVIRONMENT", "development").lower() == "production"
+    mp_webhook_secret = (os.getenv("MP_WEBHOOK_SECRET") or "").strip()
+
+    if is_prod and not mp_webhook_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="MP_WEBHOOK_SECRET não configurado em produção."
+        )
+
     if mp_webhook_secret:
+        if not resource_id or not re.fullmatch(r"\d+", resource_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Identificador de recurso inválido no webhook.")
+
         x_signature = request.headers.get("x-signature", "")
         x_request_id = request.headers.get("x-request-id", "")
-        parts = dict(part.split("=", 1) for part in x_signature.split(",") if "=" in part)
-        ts = parts.get("ts", "")
+        parts = {}
+        for part in x_signature.split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                parts[k.strip()] = v.strip()
+
+        ts_str = parts.get("ts", "")
         v1 = parts.get("v1", "")
-        manifest = f"id:{resource_id};request-id:{x_request_id};ts:{ts};"
+
+        try:
+            ts_int = int(ts_str)
+            now_ts = int(datetime.now(timezone.utc).timestamp())
+            if abs(now_ts - ts_int) > WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Assinatura de webhook expirada.")
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Timestamp de assinatura inválido.")
+
+        manifest = f"id:{resource_id};request-id:{x_request_id};ts:{ts_str};"
         expected_sig = hmac.new(mp_webhook_secret.encode("utf-8"), manifest.encode("utf-8"), hashlib.sha256).hexdigest()
         if not v1 or not hmac.compare_digest(expected_sig, v1):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Assinatura de webhook Mercado Pago inválida.")
 
-    if topic in ["payment", "payment.updated"] and resource_id:
-        payment_info = consultar_pagamento_mp(str(resource_id))
+    if topic in ["payment", "payment.updated"] and resource_id and re.fullmatch(r"\d+", resource_id):
+        payment_info = consultar_pagamento_mp(resource_id)
         if payment_info and payment_info.get("status") == "approved":
             metadata = payment_info.get("metadata", {})
             tipo = metadata.get("tipo")
@@ -425,13 +523,14 @@ async def webhook_mercadopago(request: Request, db: Session = Depends(get_db)):
 
     return {"status": "ok"}
 
+
 @router.get("/entidades/{entidade_id}/resumo")
 def obter_resumo_financeiro_entidade(
     entidade_id: int,
     db: Session = Depends(get_db),
     current_user: models.Usuario = Depends(get_current_user)
 ):
-    if current_user.tipo_usuario != "MASTER" and current_user.entidade_id != entidade_id:
+    if current_user.tipo_usuario != "MASTER" and (current_user.tipo_usuario != "ENTIDADE" or current_user.entidade_id != entidade_id):
         raise HTTPException(status_code=403, detail="Você não tem permissão para acessar os dados financeiros desta entidade.")
     entidade = db.query(models.Entidade).filter(models.Entidade.codenti == entidade_id).first()
     if not entidade:
@@ -480,6 +579,7 @@ def obter_resumo_financeiro_entidade(
         "mensalidades_pendentes": mensalidades_pendentes
     }
 
+
 @router.get("/entidades/{entidade_id}/extrato")
 def obter_extrato_entidade(
     entidade_id: int,
@@ -487,7 +587,7 @@ def obter_extrato_entidade(
     db: Session = Depends(get_db),
     current_user: models.Usuario = Depends(get_current_user)
 ):
-    if current_user.tipo_usuario != "MASTER" and current_user.entidade_id != entidade_id:
+    if current_user.tipo_usuario != "MASTER" and (current_user.tipo_usuario != "ENTIDADE" or current_user.entidade_id != entidade_id):
         raise HTTPException(status_code=403, detail="Você não tem permissão para acessar o extrato desta entidade.")
     query_m = db.query(models.MensalidadeAtleta).filter(models.MensalidadeAtleta.entidade_id == entidade_id)
     if mes:
@@ -539,6 +639,7 @@ def obter_extrato_entidade(
     extrato.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     return extrato
 
+
 @router.put("/entidades/{entidade_id}/dados-bancarios")
 def atualizar_dados_bancarios_entidade(
     entidade_id: int,
@@ -546,7 +647,7 @@ def atualizar_dados_bancarios_entidade(
     db: Session = Depends(get_db),
     current_user: models.Usuario = Depends(get_current_user)
 ):
-    if current_user.tipo_usuario != "MASTER" and current_user.entidade_id != entidade_id:
+    if current_user.tipo_usuario != "MASTER" and (current_user.tipo_usuario != "ENTIDADE" or current_user.entidade_id != entidade_id):
         raise HTTPException(status_code=403, detail="Apenas o gestor da entidade ou Master pode alterar dados bancários.")
     entidade = db.query(models.Entidade).filter(models.Entidade.codenti == entidade_id).first()
     if not entidade:
@@ -564,6 +665,7 @@ def atualizar_dados_bancarios_entidade(
     db.refresh(entidade)
     return {"mensagem": "Dados bancários e configurações de cobrança atualizados com sucesso!"}
 
+
 @router.post("/entidades/{entidade_id}/gerar-mensalidades-lote")
 def gerar_mensalidades_lote(
     entidade_id: int,
@@ -571,7 +673,7 @@ def gerar_mensalidades_lote(
     db: Session = Depends(get_db),
     current_user: models.Usuario = Depends(get_current_user)
 ):
-    if current_user.tipo_usuario != "MASTER" and current_user.entidade_id != entidade_id:
+    if current_user.tipo_usuario != "MASTER" and (current_user.tipo_usuario != "ENTIDADE" or current_user.entidade_id != entidade_id):
         raise HTTPException(status_code=403, detail="Apenas o gestor da entidade ou Master pode emitir mensalidades.")
     entidade = db.query(models.Entidade).filter(models.Entidade.codenti == entidade_id).first()
     if not entidade:
@@ -585,9 +687,11 @@ def gerar_mensalidades_lote(
     if not atletas:
         raise HTTPException(status_code=400, detail="Nenhum atleta ativo encontrado nesta entidade.")
 
-    valor_cobrado = float(dados.valor or entidade.valor_mensalidade_padrao or 120.00)
-    dia_venc = int(dados.dia_vencimento or entidade.dia_vencimento_mensalidade or 10)
+    valor_cobrado = float(dados.valor if dados.valor is not None else (entidade.valor_mensalidade_padrao or 120.00))
+    if valor_cobrado <= 0:
+        raise HTTPException(status_code=400, detail="O valor da mensalidade deve ser maior que zero.")
 
+    dia_venc = int(dados.dia_vencimento if dados.dia_vencimento is not None else (entidade.dia_vencimento_mensalidade or 10))
     ano, mes = map(int, dados.mes_referencia.split("-"))
     ultimo_dia_mes = calendar.monthrange(ano, mes)[1]
     dia_venc_ajustado = min(dia_venc, ultimo_dia_mes)
@@ -625,7 +729,12 @@ def gerar_mensalidades_lote(
         db.add(nova_mensalidade)
         geradas += 1
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Conflito de emissão simultânea de mensalidades. Tente novamente.")
+
     return {
         "mensagem": f"Processo concluído: {geradas} cobranças emitidas com sucesso ({ignoradas} já existiam).",
         "geradas": geradas,
@@ -636,6 +745,7 @@ def gerar_mensalidades_lote(
         "valor_liquido_unitario": taxas["valor_liquido_entidade"]
     }
 
+
 @router.post("/mensalidades/{mensalidade_id}/dar-baixa-manual")
 def dar_baixa_manual_mensalidade(
     mensalidade_id: int,
@@ -645,16 +755,21 @@ def dar_baixa_manual_mensalidade(
     mensalidade = db.query(models.MensalidadeAtleta).filter(models.MensalidadeAtleta.id == mensalidade_id).first()
     if not mensalidade:
         raise HTTPException(status_code=404, detail="Mensalidade não encontrada")
-    if current_user.tipo_usuario != "MASTER" and current_user.entidade_id != mensalidade.entidade_id:
+    if current_user.tipo_usuario != "MASTER" and (current_user.tipo_usuario != "ENTIDADE" or current_user.entidade_id != mensalidade.entidade_id):
         raise HTTPException(status_code=403, detail="Apenas a própria entidade ou Master pode dar baixa manual.")
+
+    if mensalidade.status_pagamento == "PAGO":
+        return {"mensagem": "Esta mensalidade já foi quitada.", "status": "PAGO"}
 
     mensalidade.status_pagamento = "PAGO"
     mensalidade.forma_pagamento = "DINHEIRO / MANUAL"
     mensalidade.data_pagamento = datetime.now()
     mensalidade.status_repasse = "REPASSADO"
+    mensalidade.observacoes = f"Baixa manual por usuário #{current_user.id} ({current_user.email})"
     db.commit()
 
     return {"mensagem": "Baixa manual realizada com sucesso!", "status": "PAGO"}
+
 
 @router.get("/atletas/{atleta_id}/faturas")
 def obter_faturas_atleta(
@@ -666,13 +781,9 @@ def obter_faturas_atleta(
     if not atleta:
         raise HTTPException(status_code=404, detail="Atleta não encontrado")
 
-    if current_user.tipo_usuario == "ATLETA" and current_user.atleta_id != atleta_id:
-        raise HTTPException(status_code=403, detail="Você só pode visualizar suas próprias faturas financeiras.")
-    if current_user.tipo_usuario == "ENTIDADE" and atleta.entidade_id != current_user.entidade_id:
-        raise HTTPException(status_code=403, detail="Sua entidade só pode visualizar faturas de atletas filiados à sua academia.")
+    _verificar_permissao_cobranca(current_user, atleta_id, atleta.entidade_id)
 
     mensalidades = db.query(models.MensalidadeAtleta).filter(models.MensalidadeAtleta.atleta_id == atleta_id).order_by(models.MensalidadeAtleta.id.desc()).all()
-
     pagamentos_torneio = db.query(models.Pagamento).filter(models.Pagamento.atleta_id == atleta_id).order_by(models.Pagamento.id.desc()).all()
 
     lista = []
@@ -715,6 +826,7 @@ def obter_faturas_atleta(
 
     return lista
 
+
 @router.get("/admin/repasses-pendentes")
 def listar_repasses_pendentes(
     db: Session = Depends(get_db),
@@ -756,6 +868,7 @@ def listar_repasses_pendentes(
 
     return resultado
 
+
 @router.post("/admin/executar-repasse")
 def executar_repasse_entidade(
     dados: ExecutarRepasseRequest,
@@ -769,9 +882,31 @@ def executar_repasse_entidade(
     if not entidade:
         raise HTTPException(status_code=404, detail="Entidade não encontrada")
 
+    mensalidades = db.query(models.MensalidadeAtleta).filter(
+        models.MensalidadeAtleta.entidade_id == dados.entidade_id,
+        models.MensalidadeAtleta.status_pagamento == "PAGO",
+        models.MensalidadeAtleta.status_repasse == "AGUARDANDO_REPASSE"
+    ).all()
+
+    eventos_ids = [e.codevent for e in db.query(models.Evento).filter(models.Evento.entidade_responsavel_id == dados.entidade_id).all()]
+    pagamentos_torneio = db.query(models.Pagamento).filter(
+        models.Pagamento.evento_id.in_(eventos_ids),
+        models.Pagamento.status == "PAGO",
+        models.Pagamento.status_repasse == "AGUARDANDO_REPASSE"
+    ).all() if eventos_ids else []
+
+    valor_calculado = round(
+        sum(float(m.valor_liquido_entidade) for m in mensalidades) +
+        sum(float(p.valor_liquido_entidade) for p in pagamentos_torneio),
+        2
+    )
+
+    if valor_calculado <= 0:
+        raise HTTPException(status_code=400, detail="Não há saldo líquido pendente de repasse para esta entidade.")
+
     novo_repasse = models.RepasseEntidade(
         entidade_id=dados.entidade_id,
-        valor_total=dados.valor_total,
+        valor_total=valor_calculado,
         data_repasse=datetime.now(),
         chave_pix_utilizada=dados.chave_pix_utilizada,
         comprovante_pix_url=dados.comprovante_pix_url,
@@ -781,31 +916,21 @@ def executar_repasse_entidade(
     db.add(novo_repasse)
     db.flush()
 
-    mensalidades = db.query(models.MensalidadeAtleta).filter(
-        models.MensalidadeAtleta.entidade_id == dados.entidade_id,
-        models.MensalidadeAtleta.status_pagamento == "PAGO",
-        models.MensalidadeAtleta.status_repasse == "AGUARDANDO_REPASSE"
-    ).all()
     for m in mensalidades:
         m.status_repasse = "REPASSADO"
         m.repasse_id = novo_repasse.id
 
-    eventos_ids = [e.codevent for e in db.query(models.Evento).filter(models.Evento.entidade_responsavel_id == dados.entidade_id).all()]
-    if eventos_ids:
-        pagamentos_torneio = db.query(models.Pagamento).filter(
-            models.Pagamento.evento_id.in_(eventos_ids),
-            models.Pagamento.status == "PAGO",
-            models.Pagamento.status_repasse == "AGUARDANDO_REPASSE"
-        ).all()
-        for p in pagamentos_torneio:
-            p.status_repasse = "REPASSADO"
-            p.repasse_id = novo_repasse.id
+    for p in pagamentos_torneio:
+        p.status_repasse = "REPASSADO"
+        p.repasse_id = novo_repasse.id
 
     db.commit()
     return {
-        "mensagem": f"Repasse de R$ {dados.valor_total:.2f} registrado com sucesso para {entidade.nome}!",
-        "repasse_id": novo_repasse.id
+        "mensagem": f"Repasse de R$ {valor_calculado:.2f} registrado com sucesso para {entidade.nome}!",
+        "repasse_id": novo_repasse.id,
+        "valor_repassado": valor_calculado
     }
+
 
 @router.get("/admin/metricas-globais")
 def obter_metricas_globais_kudow(
@@ -832,9 +957,11 @@ def obter_metricas_globais_kudow(
         "taxa_inscricao_torneio_pct": float(config.taxa_inscricao_torneio_pct) if config else 8.0
     }
 
+
 class AtualizarTaxasRequest(BaseModel):
-    taxa_mensalidade_pct: float
-    taxa_inscricao_torneio_pct: float
+    taxa_mensalidade_pct: float = Field(ge=0, le=50)
+    taxa_inscricao_torneio_pct: float = Field(ge=0, le=50)
+
 
 @router.put("/admin/configuracoes-taxas")
 def atualizar_configuracoes_taxas(
@@ -862,6 +989,7 @@ def atualizar_configuracoes_taxas(
         "taxa_mensalidade_pct": float(config.taxa_mensalidade_pct),
         "taxa_inscricao_torneio_pct": float(config.taxa_inscricao_torneio_pct)
     }
+
 
 @router.get("/admin/historico-repasses")
 def listar_historico_repasses(

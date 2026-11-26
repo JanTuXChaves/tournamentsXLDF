@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, Date, DateTime, Text, ForeignKey, Numeric, Boolean, CheckConstraint
+from sqlalchemy import Column, Integer, String, Float, Date, DateTime, Text, ForeignKey, Numeric, Boolean, CheckConstraint, UniqueConstraint
 from sqlalchemy.orm import relationship, backref
 from database import Base
 
@@ -17,6 +17,7 @@ class Usuario(Base):
     hashed_password = Column(String(255), nullable=False)
     tipo_usuario = Column(String(50), nullable=False)
     deve_mudar_senha = Column(Boolean, default=False, nullable=True)
+    token_version = Column(Integer, default=0, nullable=False, server_default="0")
 
     entidade_id = Column(Integer, ForeignKey("entidade.codenti"), nullable=True)
     atleta_id = Column(Integer, ForeignKey("atleta.codatl"), nullable=True)
@@ -94,6 +95,7 @@ class Colaborador(Base):
     codcola = Column(Integer, primary_key=True, index=True)
     nome = Column(String(150), nullable=False)
     entidade = Column(String(150))
+    entidade_id = Column(Integer, ForeignKey("entidade.codenti"), nullable=True)
     funcao = Column(String(100))
     categoria_arbitro = Column(String(150))
 
@@ -138,6 +140,9 @@ class CertificadoAtleta(Base):
 
 class Inscricao(Base):
     __tablename__ = "inscricao"
+    __table_args__ = (
+        UniqueConstraint("evento_id", "atleta_id", name="uq_inscricao_evento_atleta"),
+    )
 
     codinsc = Column(Integer, primary_key=True, index=True)
     evento_id = Column(Integer, ForeignKey("evento.codevent"))
@@ -219,6 +224,9 @@ class RepasseEntidade(Base):
 
 class MensalidadeAtleta(Base):
     __tablename__ = "mensalidade_atleta"
+    __table_args__ = (
+        UniqueConstraint("entidade_id", "atleta_id", "mes_referencia", name="uq_mensalidade_entidade_atleta_mes"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     entidade_id = Column(Integer, ForeignKey("entidade.codenti"), nullable=False)
