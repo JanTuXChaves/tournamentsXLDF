@@ -27,7 +27,13 @@ CATEGORIAS_PADRAO = [
     {"descricao": "MASTER", "sexo": "FEMININO", "classificacao": "ABSOLUTO", "nome_categoria": "Master Fem Misto", "idade_minima": 36, "idade_maxima": 99, "peso_minimo": 0, "peso_maximo": 150.0},
 ]
 
+def _check_not_production():
+    if os.getenv("ENVIRONMENT", "development").lower() == "production":
+        raise RuntimeError("CRÍTICO: seed.py não pode ser executado em produção!")
+
+
 def garantir_master_e_categorias(db):
+    _check_not_production()
     master = db.query(models.Usuario).filter(models.Usuario.email == "master@kudow.com").first()
     if not master:
         master = models.Usuario(
@@ -59,6 +65,7 @@ def garantir_master_e_categorias(db):
     return master
 
 def reset_database():
+    _check_not_production()
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
@@ -69,6 +76,7 @@ def reset_database():
         db.close()
 
 def seed_torneio_32_atletas():
+    _check_not_production()
     db = SessionLocal()
     try:
         master_user = garantir_master_e_categorias(db)

@@ -577,7 +577,7 @@ const PlacarControle = () => {
                     </button>
                     <button
                         className="btn btn-primary"
-                        onClick={() => window.open(`/placar?partida_id=${partidaId}`, '_blank')}
+                        onClick={() => window.open(`/placar?partida_id=${partidaId}`, '_blank', 'noopener,noreferrer')}
                         style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 'bold' }}
                     >
                         <ExternalLink size={16} /> 🖥️ Abrir Telão do Público

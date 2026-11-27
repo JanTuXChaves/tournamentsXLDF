@@ -18,6 +18,7 @@ class Usuario(Base):
     tipo_usuario = Column(String(50), nullable=False)
     deve_mudar_senha = Column(Boolean, default=False, nullable=True)
     token_version = Column(Integer, default=0, nullable=False, server_default="0")
+    refresh_jti = Column(String(64), nullable=True)
 
     entidade_id = Column(Integer, ForeignKey("entidade.codenti"), nullable=True)
     atleta_id = Column(Integer, ForeignKey("atleta.codatl"), nullable=True)
@@ -148,7 +149,7 @@ class Inscricao(Base):
     evento_id = Column(Integer, ForeignKey("evento.codevent"))
     atleta_id = Column(Integer, ForeignKey("atleta.codatl"))
     categoria_id = Column(Integer, ForeignKey("categoria.codcat"))
-    status = Column(String(50), default="CONFIRMADA")
+    status = Column(String(50), default="PENDENTE_PAGAMENTO")
 
     rel_evento = relationship("Evento", backref="inscricoes")
     rel_atleta = relationship("Atleta", backref="inscricoes")
@@ -179,7 +180,9 @@ class PasswordResetToken(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     email = Column(String(150), index=True, nullable=False)
-    code = Column(String(10), nullable=False)
+    code = Column(String(10), nullable=True)
+    code_hash = Column(String(64), nullable=True)
+    attempts = Column(Integer, default=0, nullable=False, server_default="0")
     expires_at = Column(DateTime, nullable=False)
     used = Column(Boolean, default=False, nullable=False)
 
@@ -269,6 +272,9 @@ class MensalidadeAtleta(Base):
 
 class Pagamento(Base):
     __tablename__ = "pagamentos"
+    __table_args__ = (
+        UniqueConstraint("inscricao_id", name="uq_pagamento_inscricao"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     inscricao_id = Column(Integer, ForeignKey("inscricao.codinsc", ondelete="CASCADE"), nullable=False)

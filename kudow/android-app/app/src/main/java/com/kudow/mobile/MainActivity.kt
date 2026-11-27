@@ -271,27 +271,27 @@ fun LoginECadastroScreen(onLoginSuccess: (SessaoMobile) -> Unit) {
 
         item {
             Button(
-                onClick = {
+                onClick = submit@{
                     mensagemStatus = null
                     if (modoCadastro) {
                         if (nome.trim().length < 2 || email.isBlank()) {
                             mensagemStatus = "Preencha nome completo e e-mail válido."
-                            return@Button
+                            return@submit
                         }
                         if (senha.length < 8) {
                             mensagemStatus = "A senha deve ter no mínimo 8 caracteres."
-                            return@Button
+                            return@submit
                         }
                         if (tipoCadastro == PerfilUsuario.ATLETA) {
                             val cpfDigitos = cpfOuTelefone.filter { it.isDigit() }
                             if (cpfDigitos.length != 11) {
                                 mensagemStatus = "Informe um CPF válido com 11 dígitos."
-                                return@Button
+                                return@submit
                             }
                         }
                         if (!KudowApiClient.configurarServidor(servidorUrl)) {
                             mensagemStatus = "URL do servidor inválida. Use HTTPS para servidores externos."
-                            return@Button
+                            return@submit
                         }
                         scope.launch {
                             carregando = true
@@ -331,7 +331,7 @@ fun LoginECadastroScreen(onLoginSuccess: (SessaoMobile) -> Unit) {
                     } else {
                         if (email.isBlank() || senha.isBlank()) {
                             mensagemStatus = "Informe e-mail e senha para entrar."
-                            return@Button
+                            return@submit
                         }
                         autenticar(email, senha)
                     }
@@ -820,6 +820,7 @@ fun InscricaoLoteEntidadeScreen(sessao: SessaoMobile = SessaoMobile("Federação
         )
     }
     var inscritosIds by remember { mutableStateOf(setOf<Int>()) }
+    var erroInscricaoLote by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(sessao.entidadeId, sessao.token) {
         try {
@@ -841,6 +842,9 @@ fun InscricaoLoteEntidadeScreen(sessao: SessaoMobile = SessaoMobile("Federação
         item {
             Text("Inscrever Alunos da Academia", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Text("Inscreva seus atletas filiados na categoria natural ou em categoria acima", color = TextMuted, fontSize = 12.sp)
+            if (erroInscricaoLote != null) {
+                Text(erroInscricaoLote!!, color = Color(0xFFEF4444), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
         items(alunos) { aluno ->
             val jaInscrito = inscritosIds.contains(aluno.codatl)
@@ -857,6 +861,7 @@ fun InscricaoLoteEntidadeScreen(sessao: SessaoMobile = SessaoMobile("Federação
                     Button(
                         onClick = {
                             scope.launch {
+                                erroInscricaoLote = null
                                 val catId = if ((aluno.peso ?: 70.0) <= 70.0) 5 else 6
                                 if (sessao.token != null) {
                                     try {
@@ -865,10 +870,13 @@ fun InscricaoLoteEntidadeScreen(sessao: SessaoMobile = SessaoMobile("Federação
                                             eventoId = 1,
                                             payload = InscricaoRequest(aluno.codatl, catId)
                                         )
+                                        inscritosIds = inscritosIds + aluno.codatl
                                     } catch (_: Exception) {
+                                        erroInscricaoLote = "⚠️ Falha ao inscrever ${aluno.nome} na API."
                                     }
+                                } else {
+                                    erroInscricaoLote = "⚠️ Faça login autenticado com a API para inscrever alunos."
                                 }
-                                inscritosIds = inscritosIds + aluno.codatl
                             }
                         },
                         enabled = !jaInscrito,
@@ -1044,10 +1052,10 @@ fun PesagemOficialMobileScreen(sessao: SessaoMobile = SessaoMobile("Admin Master
                                         )
                                         statusMensagem = "✅ ${item.atleta_nome}: ${r.status} (${r.peso_aferido}kg)"
                                     } catch (_: Exception) {
-                                        statusMensagem = "✅ Pesagem validada para ${item.atleta_nome} ($pesoVal kg)"
+                                        statusMensagem = "⚠️ Falha ao registrar pesagem na API. Verifique autenticação e conexão."
                                     }
                                 } else {
-                                    statusMensagem = "✅ Pesagem validada para ${item.atleta_nome} ($pesoVal kg)"
+                                    statusMensagem = "⚠️ Faça login autenticado com a API para validar pesagens."
                                 }
                             }
                         },

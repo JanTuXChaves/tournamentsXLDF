@@ -1,7 +1,8 @@
 import base64
 import io
 import os
-from typing import Optional, Tuple
+import re
+from typing import Optional
 
 from PIL import Image, UnidentifiedImageError
 from fastapi import HTTPException
@@ -9,8 +10,25 @@ from reportlab.graphics.barcode import qr
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_CSV_BYTES = 2 * 1024 * 1024
+MAX_CSV_ROWS = 500
+MAX_IMAGE_DIMENSION = 4096
+
+Image.MAX_IMAGE_PIXELS = 12_000_000
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def normalize_cpf(raw: Optional[str]) -> Optional[str]:
+    """Normaliza CPF para XXX.XXX.XXX-XX quando possuir 11 dígitos."""
+    if raw is None:
+        return None
+    stripped = str(raw).strip()
+    if not stripped:
+        return None
+    digits = re.sub(r"\D", "", stripped)
+    if len(digits) == 11:
+        return f"{digits[:3]}.{digits[3:6]}.{digits[6:9]}-{digits[9:]}"
+    return stripped
 
 
 def sanitize_csv_cell(value: Optional[str]) -> Optional[str]:
@@ -27,8 +45,20 @@ def validate_and_reencode_image(content: bytes, ext: str) -> bytes:
     """Valida assinatura real da imagem via Pillow e re-codifica removendo EXIF/payloads."""
     try:
         with Image.open(io.BytesIO(content)) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0 or w > MAX_IMAGE_DIMENSION or h > MAX_IMAGE_DIMENSION:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Dimensões da imagem excedem o limite permitido ({MAX_IMAGE_DIMENSION}x{MAX_IMAGE_DIMENSION})."
+                )
             img.verify()
         with Image.open(io.BytesIO(content)) as img:
+            w, h = img.size
+            if w > MAX_IMAGE_DIMENSION or h > MAX_IMAGE_DIMENSION:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Dimensões da imagem excedem o limite permitido ({MAX_IMAGE_DIMENSION}x{MAX_IMAGE_DIMENSION})."
+                )
             fmt_map = {
                 ".png": "PNG",
                 ".jpg": "JPEG",

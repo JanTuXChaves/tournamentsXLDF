@@ -1,3 +1,4 @@
+import hmac
 import os
 import re
 import secrets
@@ -18,6 +19,7 @@ from security import (
     create_refresh_token,
     decode_token,
     get_password_hash,
+    hash_reset_code,
     verify_password,
 )
 
@@ -30,6 +32,8 @@ _login_failed_attempts: dict[str, list[datetime]] = defaultdict(list)
 _login_ip_attempts: dict[str, list[datetime]] = defaultdict(list)
 _reset_failed_attempts: dict[str, list[datetime]] = defaultdict(list)
 _forgot_requests: dict[str, list[datetime]] = defaultdict(list)
+_register_ip_attempts: dict[str, list[datetime]] = defaultdict(list)
+_refresh_ip_attempts: dict[str, list[datetime]] = defaultdict(list)
 
 MAX_LOGIN_ATTEMPTS = 10
 MAX_LOGIN_ATTEMPTS_PER_IP = 40
@@ -37,6 +41,8 @@ LOGIN_WINDOW_MINUTES = 5
 MAX_RESET_ATTEMPTS = 5
 RESET_WINDOW_MINUTES = 15
 MAX_FORGOT_PER_WINDOW = 5
+MAX_REGISTER_PER_IP = 10
+MAX_REFRESH_PER_IP = 30
 MAX_TRACKED_KEYS = 5000
 
 
@@ -80,7 +86,18 @@ def _build_user_claims(user: models.Usuario, db: Session) -> dict:
 
 
 @router.post("/register", response_model=schemas.UsuarioResponse, status_code=status.HTTP_201_CREATED)
-def register_user(user: schemas.PublicRegisterRequest, db: Session = Depends(get_db)):
+def register_user(http_request: Request, user: schemas.PublicRegisterRequest, db: Session = Depends(get_db)):
+    client_ip = _client_ip(http_request)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=RESET_WINDOW_MINUTES)
+    reg_attempts = _prune_attempts(_register_ip_attempts, client_ip, cutoff)
+    if len(reg_attempts) >= MAX_REGISTER_PER_IP:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Muitas tentativas de cadastro a partir deste IP. Aguarde alguns minutos."
+        )
+    _register_ip_attempts[client_ip].append(now)
+
     email_norm = user.email.strip().lower()
 
     db_user = db.query(models.Usuario).filter(func.lower(models.Usuario.email) == email_norm).first()
@@ -202,14 +219,21 @@ def login_for_access_token(
 
     _login_failed_attempts.pop(combo_key, None)
 
+    refresh_jti = secrets.token_hex(16)
+    user.refresh_jti = refresh_jti
+    db.commit()
+
     user_payload = _build_user_claims(user, db)
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(data=user_payload, expires_delta=access_token_expires)
-    refresh_token = create_refresh_token(data={
-        "email": user.email,
-        "tipo_usuario": user.tipo_usuario,
-        "tv": int(getattr(user, "token_version", 0) or 0),
-    })
+    refresh_token = create_refresh_token(
+        data={
+            "email": user.email,
+            "tipo_usuario": user.tipo_usuario,
+            "tv": int(getattr(user, "token_version", 0) or 0),
+        },
+        jti=refresh_jti,
+    )
 
     return {
         "access_token": access_token,
@@ -219,7 +243,22 @@ def login_for_access_token(
 
 
 @router.post("/refresh", response_model=schemas.Token)
-def refresh_access_token(request: schemas.RefreshTokenRequest, db: Session = Depends(get_db)):
+def refresh_access_token(
+    http_request: Request,
+    request: schemas.RefreshTokenRequest,
+    db: Session = Depends(get_db)
+):
+    client_ip = _client_ip(http_request)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=LOGIN_WINDOW_MINUTES)
+    ref_attempts = _prune_attempts(_refresh_ip_attempts, client_ip, cutoff)
+    if len(ref_attempts) >= MAX_REFRESH_PER_IP:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Muitas solicitações de renovação de sessão. Aguarde alguns minutos."
+        )
+    _refresh_ip_attempts[client_ip].append(now)
+
     payload = decode_token(request.refresh_token)
     if not payload or payload.get("type") != "refresh":
         raise HTTPException(
@@ -242,13 +281,32 @@ def refresh_access_token(request: schemas.RefreshTokenRequest, db: Session = Dep
             detail="Sessão revogada. Faça login novamente."
         )
 
+    stored_jti = getattr(user, "refresh_jti", None)
+    token_jti = payload.get("jti")
+    if not stored_jti or not isinstance(token_jti, str) or not hmac.compare_digest(stored_jti, token_jti):
+        # Possível reutilização de refresh token antigo: revoga toda a sessão do usuário
+        user.refresh_jti = None
+        user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token já utilizado ou revogado. Faça login novamente."
+        )
+
+    new_refresh_jti = secrets.token_hex(16)
+    user.refresh_jti = new_refresh_jti
+    db.commit()
+
     user_payload = _build_user_claims(user, db)
     new_access_token = create_access_token(data=user_payload)
-    new_refresh_token = create_refresh_token(data={
-        "email": user.email,
-        "tipo_usuario": user.tipo_usuario,
-        "tv": int(getattr(user, "token_version", 0) or 0),
-    })
+    new_refresh_token = create_refresh_token(
+        data={
+            "email": user.email,
+            "tipo_usuario": user.tipo_usuario,
+            "tv": int(getattr(user, "token_version", 0) or 0),
+        },
+        jti=new_refresh_jti,
+    )
 
     return {
         "access_token": new_access_token,
@@ -290,7 +348,9 @@ def forgot_password(
 
         reset_record = models.PasswordResetToken(
             email=email,
-            code=code,
+            code="*",
+            code_hash=hash_reset_code(code),
+            attempts=0,
             expires_at=expires_at,
             used=False
         )
@@ -331,28 +391,15 @@ def reset_password(
 
     token_record = db.query(models.PasswordResetToken).filter(
         models.PasswordResetToken.email == email,
-        models.PasswordResetToken.code == code,
         models.PasswordResetToken.used == False
     ).order_by(models.PasswordResetToken.id.desc()).first()
 
     if not token_record:
         _reset_failed_attempts[combo_key].append(now)
-        if len(_reset_failed_attempts[combo_key]) >= MAX_RESET_ATTEMPTS:
-            db.query(models.PasswordResetToken).filter(
-                models.PasswordResetToken.email == email,
-                models.PasswordResetToken.used == False
-            ).update({"used": True})
-            db.commit()
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Número máximo de tentativas excedido. Solicite um novo código de recuperação."
-            )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Código de recuperação inválido ou inexistente."
         )
-
-    _reset_failed_attempts.pop(combo_key, None)
 
     exp = token_record.expires_at
     if exp.tzinfo is None:
@@ -366,6 +413,31 @@ def reset_password(
             detail="Código de recuperação expirou."
         )
 
+    provided_hash = hash_reset_code(code)
+    stored_hash = getattr(token_record, "code_hash", None)
+    if stored_hash:
+        code_matches = hmac.compare_digest(stored_hash, provided_hash)
+    else:
+        code_matches = bool(token_record.code and hmac.compare_digest(token_record.code, code))
+
+    if not code_matches:
+        _reset_failed_attempts[combo_key].append(now)
+        token_record.attempts = int(getattr(token_record, "attempts", 0) or 0) + 1
+        if token_record.attempts >= MAX_RESET_ATTEMPTS or len(_reset_failed_attempts[combo_key]) >= MAX_RESET_ATTEMPTS:
+            token_record.used = True
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Número máximo de tentativas excedido. Solicite um novo código de recuperação."
+            )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Código de recuperação inválido ou inexistente."
+        )
+
+    _reset_failed_attempts.pop(combo_key, None)
+
     user = db.query(models.Usuario).filter(func.lower(models.Usuario.email) == email).first()
     if not user:
         raise HTTPException(
@@ -376,6 +448,7 @@ def reset_password(
     user.hashed_password = get_password_hash(new_password)
     user.deve_mudar_senha = False
     user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
+    user.refresh_jti = None
     token_record.used = True
     db.commit()
 

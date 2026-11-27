@@ -39,4 +39,56 @@ api.interceptors.request.use(
     }
 );
 
+let refreshInFlight = null;
+
+api.interceptors.response.use(
+    (response) => response,
+    async (error) => {
+        const originalRequest = error.config;
+        const reqUrl = originalRequest?.url || '';
+        const skipAuthPaths = ['/auth/login', '/auth/refresh', '/auth/register', '/auth/reset-password', '/auth/forgot-password'];
+        const shouldSkip = skipAuthPaths.some((p) => reqUrl.includes(p));
+
+        if (error.response?.status === 401 && originalRequest && !originalRequest._retry && !shouldSkip) {
+            const refreshToken = localStorage.getItem('kudow_refresh_token');
+            if (!refreshToken) {
+                localStorage.removeItem('kudow_token');
+                if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+                    window.location.assign('/login');
+                }
+                return Promise.reject(error);
+            }
+
+            originalRequest._retry = true;
+            try {
+                if (!refreshInFlight) {
+                    refreshInFlight = axios.post(`${API_BASE_URL}/auth/refresh`, {
+                        refresh_token: refreshToken
+                    }).finally(() => {
+                        refreshInFlight = null;
+                    });
+                }
+                const resRefresh = await refreshInFlight;
+                const { access_token, refresh_token: newRefresh } = resRefresh.data || {};
+                if (access_token) {
+                    localStorage.setItem('kudow_token', access_token);
+                    if (newRefresh) {
+                        localStorage.setItem('kudow_refresh_token', newRefresh);
+                    }
+                    originalRequest.headers = originalRequest.headers || {};
+                    originalRequest.headers.Authorization = `Bearer ${access_token}`;
+                    return api(originalRequest);
+                }
+            } catch {
+                localStorage.removeItem('kudow_token');
+                localStorage.removeItem('kudow_refresh_token');
+                if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+                    window.location.assign('/login');
+                }
+            }
+        }
+        return Promise.reject(error);
+    }
+);
+
 export default api;

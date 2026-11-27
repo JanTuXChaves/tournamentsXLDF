@@ -4,8 +4,6 @@ import api from '../services/api';
 import { AuthContext } from '../contexts/AuthContext';
 
 const CheckoutModal = ({ isOpen, onClose, tipo, itemId, titulo, valor, onPaymentSuccess }) => {
-    if (!isOpen) return null;
-
     const { user } = useContext(AuthContext) || {};
     const [activeTab, setActiveTab] = useState('pix');
     const [loading, setLoading] = useState(false);
@@ -55,6 +53,8 @@ const CheckoutModal = ({ isOpen, onClose, tipo, itemId, titulo, valor, onPayment
             if (interval) clearInterval(interval);
         };
     }, [isOpen, isPaid, paymentData, tipo, itemId]);
+
+    if (!isOpen) return null;
 
     const gerarPagamento = async (metodo) => {
         setLoading(true);
@@ -357,7 +357,11 @@ const CheckoutModal = ({ isOpen, onClose, tipo, itemId, titulo, valor, onPayment
                                     )}
 
                                     {activeTab === 'cartao' && (
-                                        <form onSubmit={(e) => { e.preventDefault(); gerarPagamento('CARTAO_CREDITO'); }} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                                        import.meta.env.DEV ? (
+                                            <form onSubmit={(e) => { e.preventDefault(); gerarPagamento('CARTAO_CREDITO'); }} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+                                                <div style={{ fontSize: '0.75rem', padding: '0.5rem', borderRadius: '6px', backgroundColor: 'rgba(245, 158, 11, 0.12)', color: '#f59e0b' }}>
+                                                    Modo Sandbox (Desenvolvimento): tokenização simulada para testes locais.
+                                                </div>
                                             <div>
                                                 <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', display: 'block', marginBottom: '0.25rem' }}>Número do Cartão</label>
                                                 <input
@@ -439,15 +443,26 @@ const CheckoutModal = ({ isOpen, onClose, tipo, itemId, titulo, valor, onPayment
                                                 </div>
                                             </div>
 
-                                            <button
-                                                type="submit"
-                                                className="btn btn-primary"
-                                                disabled={loading}
-                                                style={{ marginTop: '0.5rem', padding: '0.75rem', fontWeight: 700, fontSize: '0.95rem' }}
-                                            >
-                                                {loading ? 'Processando...' : `Pagar R$ ${parseFloat(valor).toFixed(2).replace('.', ',')}`}
-                                            </button>
-                                        </form>
+                                                <button
+                                                    type="submit"
+                                                    className="btn btn-primary"
+                                                    disabled={loading}
+                                                    style={{ marginTop: '0.5rem', padding: '0.75rem', fontWeight: 700, fontSize: '0.95rem' }}
+                                                >
+                                                    {loading ? 'Processando...' : `Pagar R$ ${parseFloat(valor).toFixed(2).replace('.', ',')}`}
+                                                </button>
+                                            </form>
+                                        ) : (
+                                            <div style={{ padding: '1.25rem', borderRadius: '8px', backgroundColor: 'var(--bg-primary)', border: '1px solid var(--border-color)', textAlign: 'center', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
+                                                <AlertCircle size={28} color="#f59e0b" style={{ marginBottom: '0.5rem' }} />
+                                                <div style={{ fontWeight: 700, color: 'var(--text-primary)', marginBottom: '0.35rem' }}>
+                                                    Pagamento via Cartão indisponível neste modo
+                                                </div>
+                                                <div>
+                                                    Por segurança PCI-DSS, utilize as abas <strong>PIX</strong> ou <strong>Boleto</strong> para concluir seu pagamento.
+                                                </div>
+                                            </div>
+                                        )
                                     )}
 
                                     {activeTab === 'boleto' && (
@@ -518,7 +533,7 @@ const CheckoutModal = ({ isOpen, onClose, tipo, itemId, titulo, valor, onPayment
                                 🔒 Ambiente Seguro Mercado Pago
                             </div>
 
-                            {(import.meta.env.DEV || user?.tipo_usuario === 'MASTER') && (
+                            {import.meta.env.DEV && user?.tipo_usuario !== 'ARBITRO' && (
                                 <button
                                     type="button"
                                     onClick={handleSimularPagamento}

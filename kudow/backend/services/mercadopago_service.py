@@ -6,10 +6,17 @@ from sqlalchemy.orm import Session
 import models
 from security_utils import generate_qr_base64_png
 
-MP_ACCESS_TOKEN = (
-    os.getenv("MP_ACCESS_TOKEN") or os.getenv("MERCADO_PAGO_ACCESS_TOKEN") or ""
-).strip()
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+except ImportError:
+    pass
+
 BASE_URL = "https://api.mercadopago.com/v1"
+
+
+def _get_mp_access_token() -> str:
+    return (os.getenv("MP_ACCESS_TOKEN") or os.getenv("MERCADO_PAGO_ACCESS_TOKEN") or "").strip()
 
 
 def _is_production() -> bool:
@@ -17,7 +24,8 @@ def _is_production() -> bool:
 
 
 def _has_real_mp_token() -> bool:
-    return bool(MP_ACCESS_TOKEN and not MP_ACCESS_TOKEN.startswith("TEST_MOCK"))
+    token_mp = _get_mp_access_token()
+    return bool(token_mp and not token_mp.startswith("TEST_MOCK"))
 
 
 def calcular_taxas(db: Session, valor_bruto: float, tipo_cobranca: str = "MENSALIDADE") -> Dict[str, float]:
@@ -55,11 +63,13 @@ def criar_pagamento_pix(
     notification_url: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
+    meta = metadata or {}
     if _has_real_mp_token():
+        token_mp = _get_mp_access_token()
         headers = {
-            "Authorization": f"Bearer {MP_ACCESS_TOKEN}",
+            "Authorization": f"Bearer {token_mp}",
             "Content-Type": "application/json",
-            "X-Idempotency-Key": f"kudow_pix_{metadata.get('tipo', 'PAY')}_{metadata.get('id', 0)}_{int(valor*100)}"
+            "X-Idempotency-Key": f"kudow_pix_{meta.get('tipo', 'PAY')}_{meta.get('id', 0)}_{int(valor*100)}"
         }
 
         cpf_clean = "".join(filter(str.isdigit, payer_cpf or "")) or "00000000000"
@@ -106,7 +116,7 @@ def criar_pagamento_pix(
     if _is_production():
         return {"success": False, "message": "Gateway Mercado Pago (MP_ACCESS_TOKEN) não configurado em produção."}
 
-    fake_id = f"MP_PIX_{int(valor*100)}_{metadata.get('tipo', 'COB')}_{metadata.get('id', 1)}"
+    fake_id = f"MP_PIX_{int(valor*100)}_{meta.get('tipo', 'COB')}_{meta.get('id', 1)}"
     fake_pix_copia_cola = (
         f"00020126580014br.gov.bcb.pix0136kudow-central-mercadopago-pix-key52040000"
         f"5303986540{float(valor):.2f}5802BR5912Kudow Plataforma6009Sao Paulo62070503***6304ABCD"
@@ -133,16 +143,19 @@ def criar_pagamento_cartao(
     payer_cpf: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
+    meta = metadata or {}
     if _has_real_mp_token():
+        token_mp = _get_mp_access_token()
         headers = {
-            "Authorization": f"Bearer {MP_ACCESS_TOKEN}",
-            "Content-Type": "application/json"
+            "Authorization": f"Bearer {token_mp}",
+            "Content-Type": "application/json",
+            "X-Idempotency-Key": f"kudow_card_{meta.get('tipo', 'PAY')}_{meta.get('id', 0)}_{int(valor*100)}"
         }
         cpf_clean = "".join(filter(str.isdigit, payer_cpf or "")) or "00000000000"
         payload = {
             "transaction_amount": float(valor),
             "token": token,
-            "description": f"Kudow - {metadata.get('tipo', 'Pagamento') if metadata else 'Pagamento'}",
+            "description": f"Kudow - {meta.get('tipo', 'Pagamento')}",
             "installments": int(installments or 1),
             "payment_method_id": payment_method_id or "visa",
             "payer": {
@@ -152,11 +165,14 @@ def criar_pagamento_cartao(
                     "number": cpf_clean[:11]
                 }
             },
-            "metadata": metadata or {}
+            "metadata": meta
         }
         try:
             res = requests.post(f"{BASE_URL}/payments", json=payload, headers=headers, timeout=15)
-            data = res.json()
+            try:
+                data = res.json()
+            except Exception:
+                data = {}
             if res.status_code in [200, 201]:
                 return {
                     "success": True,
@@ -169,7 +185,7 @@ def criar_pagamento_cartao(
                 }
             return {
                 "success": False,
-                "message": data.get("message") or "Cartão recusado pelo emissor."
+                "message": "Cartão recusado ou erro de validação no emissor."
             }
         except Exception as e:
             print(f"[MercadoPago Service] Erro ao processar cartão: {e}")
@@ -198,10 +214,13 @@ def criar_pagamento_boleto(
     payer_endereco: Optional[Dict[str, str]] = None,
     metadata: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
+    meta = metadata or {}
     if _has_real_mp_token():
+        token_mp = _get_mp_access_token()
         headers = {
-            "Authorization": f"Bearer {MP_ACCESS_TOKEN}",
-            "Content-Type": "application/json"
+            "Authorization": f"Bearer {token_mp}",
+            "Content-Type": "application/json",
+            "X-Idempotency-Key": f"kudow_bol_{meta.get('tipo', 'PAY')}_{meta.get('id', 0)}_{int(valor*100)}"
         }
         cpf_clean = "".join(filter(str.isdigit, payer_cpf or "")) or "00000000000"
         payload = {
@@ -259,7 +278,8 @@ def consultar_pagamento_mp(payment_id: str) -> Optional[Dict[str, Any]]:
     if not re.fullmatch(r"\d+", payment_id_str):
         return None
     try:
-        headers = {"Authorization": f"Bearer {MP_ACCESS_TOKEN}"}
+        token_mp = _get_mp_access_token()
+        headers = {"Authorization": f"Bearer {token_mp}"}
         res = requests.get(f"{BASE_URL}/payments/{payment_id_str}", headers=headers, timeout=10)
         if res.status_code == 200:
             return res.json()

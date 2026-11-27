@@ -25,6 +25,7 @@ export const AuthProvider = ({ children }) => {
             const decoded = parseJwt(token);
             if (!decoded || (decoded.exp && decoded.exp * 1000 <= Date.now())) {
                 localStorage.removeItem('kudow_token');
+                localStorage.removeItem('kudow_refresh_token');
                 return null;
             }
             return { token, ...decoded };
@@ -44,8 +45,11 @@ export const AuthProvider = ({ children }) => {
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
             });
 
-            const { access_token } = response.data;
+            const { access_token, refresh_token } = response.data;
             localStorage.setItem('kudow_token', access_token);
+            if (refresh_token) {
+                localStorage.setItem('kudow_refresh_token', refresh_token);
+            }
             const decoded = parseJwt(access_token);
 
             const userData = { token: access_token, ...decoded, username: decoded?.email || username };
@@ -60,6 +64,7 @@ export const AuthProvider = ({ children }) => {
 
     const logout = () => {
         localStorage.removeItem('kudow_token');
+        localStorage.removeItem('kudow_refresh_token');
         setUser(null);
     };
 

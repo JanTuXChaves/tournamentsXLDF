@@ -78,7 +78,7 @@ def create_access_token(data: dict, expires_delta: timedelta | None = None) -> s
     return _encode_jwt(to_encode)
 
 
-def create_refresh_token(data: dict, expires_delta: timedelta | None = None) -> str:
+def create_refresh_token(data: dict, expires_delta: timedelta | None = None, jti: str | None = None) -> str:
     now = datetime.now(timezone.utc)
     expire = now + (expires_delta if expires_delta else timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS))
     to_encode = data.copy()
@@ -86,9 +86,13 @@ def create_refresh_token(data: dict, expires_delta: timedelta | None = None) -> 
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
         "type": "refresh",
-        "jti": secrets.token_hex(8),
+        "jti": jti or secrets.token_hex(16),
     })
     return _encode_jwt(to_encode)
+
+
+def hash_reset_code(code: str) -> str:
+    return hmac.new(SECRET_KEY.encode("utf-8"), code.strip().encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def decode_token(token: str) -> dict | None:
@@ -118,8 +122,9 @@ def decode_token(token: str) -> dict | None:
         if exp is None or not isinstance(exp, (int, float)) or int(exp) < now_ts:
             return None
         nbf = payload.get("nbf")
-        if nbf is not None and isinstance(nbf, (int, float)) and int(nbf) > now_ts:
-            return None
+        if nbf is not None:
+            if not isinstance(nbf, (int, float)) or int(nbf) > now_ts:
+                return None
         return payload
     except Exception:
         return None

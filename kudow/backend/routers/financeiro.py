@@ -151,6 +151,8 @@ def pagar_mensalidade(
     elif metodo == "CARTAO_CREDITO":
         if not dados.card_token:
             raise HTTPException(status_code=400, detail="Token do cartão de crédito é obrigatório.")
+        if os.getenv("ENVIRONMENT", "development").lower() == "production" and dados.card_token.startswith("tok_mock_"):
+            raise HTTPException(status_code=400, detail="Token de cartão inválido em produção.")
 
         res_mp = criar_pagamento_cartao(
             valor=valor_float,
@@ -257,7 +259,18 @@ def pagar_inscricao_torneio(
             created_at=datetime.now()
         )
         db.add(pagamento)
-        db.flush()
+        try:
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            pagamento = db.query(models.Pagamento).filter(models.Pagamento.inscricao_id == inscricao_id).first()
+            if not pagamento:
+                raise HTTPException(status_code=409, detail="Conflito ao registrar pagamento da inscrição.")
+            if pagamento.status == "PAGO":
+                return {"mensagem": "Taxa de inscrição já está quitada!", "status": "PAGO"}
+            pagamento.valor_bruto = valor_bruto
+            pagamento.taxa_kudow = taxas["taxa_kudow"]
+            pagamento.valor_liquido_entidade = taxas["valor_liquido_entidade"]
     else:
         if pagamento.status == "PAGO":
             return {"mensagem": "Taxa de inscrição já está quitada!", "status": "PAGO"}
@@ -304,6 +317,8 @@ def pagar_inscricao_torneio(
     elif metodo == "CARTAO_CREDITO":
         if not dados.card_token:
             raise HTTPException(status_code=400, detail="Token do cartão de crédito é obrigatório.")
+        if os.getenv("ENVIRONMENT", "development").lower() == "production" and dados.card_token.startswith("tok_mock_"):
+            raise HTTPException(status_code=400, detail="Token de cartão inválido em produção.")
 
         res_mp = criar_pagamento_cartao(
             valor=valor_bruto,
@@ -411,7 +426,7 @@ def simular_pagamento_teste(
     db: Session = Depends(get_db),
     current_user: models.Usuario = Depends(get_current_user)
 ):
-    if os.getenv("ENVIRONMENT", "development").lower() == "production" and current_user.tipo_usuario != "MASTER":
+    if os.getenv("ENVIRONMENT", "development").lower() == "production":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Simulação de pagamentos de teste está desativada em ambiente de produção."
@@ -455,7 +470,11 @@ async def webhook_mercadopago(request: Request, db: Session = Depends(get_db)):
         body = {}
 
     topic = request.query_params.get("topic") or body.get("type")
-    raw_resource_id = request.query_params.get("id") or (body.get("data", {}).get("id") if isinstance(body.get("data"), dict) else None)
+    raw_resource_id = (
+        request.query_params.get("id")
+        or request.query_params.get("data.id")
+        or (body.get("data", {}).get("id") if isinstance(body.get("data"), dict) else None)
+    )
     resource_id = str(raw_resource_id).strip() if raw_resource_id is not None else ""
 
     is_prod = os.getenv("ENVIRONMENT", "development").lower() == "production"
@@ -501,10 +520,20 @@ async def webhook_mercadopago(request: Request, db: Session = Depends(get_db)):
             metadata = payment_info.get("metadata", {})
             tipo = metadata.get("tipo")
             ref_id = metadata.get("id")
+            paid_amount = float(payment_info.get("transaction_amount") or 0)
+            currency = str(payment_info.get("currency_id") or "BRL").upper()
+            mp_id_str = str(payment_info.get("id") or resource_id)
+
+            if currency != "BRL":
+                return {"status": "ignored_currency"}
 
             if tipo == "MENSALIDADE" and ref_id:
                 m = db.query(models.MensalidadeAtleta).filter(models.MensalidadeAtleta.id == ref_id).first()
                 if m and m.status_pagamento != "PAGO":
+                    if paid_amount + 0.01 < float(m.valor_bruto):
+                        return {"status": "ignored_amount"}
+                    if m.mp_payment_id and str(m.mp_payment_id).isdigit() and str(m.mp_payment_id) != mp_id_str:
+                        return {"status": "ignored_payment_id"}
                     m.status_pagamento = "PAGO"
                     m.data_pagamento = datetime.now()
                     m.mp_status_detail = "accredited"
@@ -513,6 +542,10 @@ async def webhook_mercadopago(request: Request, db: Session = Depends(get_db)):
             elif tipo == "INSCRICAO_TORNEIO" and ref_id:
                 p = db.query(models.Pagamento).filter(models.Pagamento.id == ref_id).first()
                 if p and p.status != "PAGO":
+                    if paid_amount + 0.01 < float(p.valor_bruto):
+                        return {"status": "ignored_amount"}
+                    if p.mp_payment_id and str(p.mp_payment_id).isdigit() and str(p.mp_payment_id) != mp_id_str:
+                        return {"status": "ignored_payment_id"}
                     p.status = "PAGO"
                     p.pago_em = datetime.now()
                     p.mp_status_detail = "accredited"
@@ -904,6 +937,9 @@ def executar_repasse_entidade(
     if valor_calculado <= 0:
         raise HTTPException(status_code=400, detail="Não há saldo líquido pendente de repasse para esta entidade.")
 
+    m_ids = [m.id for m in mensalidades]
+    p_ids = [p.id for p in pagamentos_torneio]
+
     novo_repasse = models.RepasseEntidade(
         entidade_id=dados.entidade_id,
         valor_total=valor_calculado,
@@ -916,13 +952,29 @@ def executar_repasse_entidade(
     db.add(novo_repasse)
     db.flush()
 
-    for m in mensalidades:
-        m.status_repasse = "REPASSADO"
-        m.repasse_id = novo_repasse.id
+    if m_ids:
+        updated_m = db.query(models.MensalidadeAtleta).filter(
+            models.MensalidadeAtleta.id.in_(m_ids),
+            models.MensalidadeAtleta.status_repasse == "AGUARDANDO_REPASSE"
+        ).update(
+            {"status_repasse": "REPASSADO", "repasse_id": novo_repasse.id},
+            synchronize_session=False
+        )
+        if updated_m != len(m_ids):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Conflito de concorrência no repasse. Atualize e tente novamente.")
 
-    for p in pagamentos_torneio:
-        p.status_repasse = "REPASSADO"
-        p.repasse_id = novo_repasse.id
+    if p_ids:
+        updated_p = db.query(models.Pagamento).filter(
+            models.Pagamento.id.in_(p_ids),
+            models.Pagamento.status_repasse == "AGUARDANDO_REPASSE"
+        ).update(
+            {"status_repasse": "REPASSADO", "repasse_id": novo_repasse.id},
+            synchronize_session=False
+        )
+        if updated_p != len(p_ids):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Conflito de concorrência no repasse. Atualize e tente novamente.")
 
     db.commit()
     return {

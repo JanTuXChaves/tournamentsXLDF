@@ -902,7 +902,7 @@ const EventoDetail = () => {
                                                                 type="button"
                                                                 className="btn btn-secondary"
                                                                 style={{ padding: '3px 8px', fontSize: '0.75rem', borderRadius: '4px', height: '26px' }}
-                                                                onClick={() => window.open(`/placar?partida_id=${m.codpartida}`, '_blank')}
+                                                                onClick={() => window.open(`/placar?partida_id=${m.codpartida}`, '_blank', 'noopener,noreferrer')}
                                                                 title="Abrir Telão / TV com Placar Digital para Público e Atletas"
                                                             >
                                                                 📺 Telão do Tatame
@@ -912,7 +912,7 @@ const EventoDetail = () => {
                                                                     type="button"
                                                                     className="btn btn-primary"
                                                                     style={{ padding: '3px 8px', fontSize: '0.75rem', borderRadius: '4px', height: '26px' }}
-                                                                    onClick={() => window.open(`/placar/controle?partida_id=${m.codpartida}`, '_blank')}
+                                                                    onClick={() => window.open(`/placar/controle?partida_id=${m.codpartida}`, '_blank', 'noopener,noreferrer')}
                                                                     title="Abrir Mesa de Controle do Árbitro / Mesário"
                                                                 >
                                                                     🎛️ Mesa de Controle

@@ -102,6 +102,7 @@ class PublicRegisterRequest(BaseModel):
 class UsuarioUpdate(BaseModel):
     email: Optional[EmailStr] = None
     password: Optional[str] = None
+    current_password: Optional[str] = None
 
     @field_validator("password")
     @classmethod

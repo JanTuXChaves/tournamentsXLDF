@@ -43,16 +43,6 @@ data class RegisterUsuarioRequest(
     val telefone: String? = null
 )
 
-data class AtletaCreateRequest(
-    val nome: String,
-    val cpf: String,
-    val sexo: String = "MASCULINO",
-    val faixa: String? = null,
-    val peso: Double? = null,
-    val data_nascimento: String? = null,
-    val entidade_id: Int? = null
-)
-
 data class AtletaResponseDto(
     val codatl: Int,
     val nome: String,
@@ -63,13 +53,6 @@ data class AtletaResponseDto(
     val entidade_id: Int? = null,
     val status_bloqueio: Boolean = false,
     val motivo_bloqueio: String? = null
-)
-
-data class EntidadeCreateRequest(
-    val nome: String,
-    val telefone: String? = null,
-    val respon: String? = null,
-    val estado: String? = "SP"
 )
 
 data class EntidadeResponseDto(

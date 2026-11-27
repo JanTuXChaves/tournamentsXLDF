@@ -209,6 +209,18 @@ const AtletaProfile = () => {
         }
     };
 
+    const handleAbrirCertificado = async (certId) => {
+        try {
+            const res = await api.get(`/atletas/${id}/certificados/${certId}/arquivo`, { responseType: 'blob' });
+            const blob = new Blob([res.data], { type: 'application/pdf' });
+            const url = URL.createObjectURL(blob);
+            window.open(url, '_blank', 'noopener,noreferrer');
+            setTimeout(() => URL.revokeObjectURL(url), 60000);
+        } catch {
+            alert("Não foi possível abrir este certificado PDF.");
+        }
+    };
+
     const entidadesFiltradas = formData.estado
         ? entidades.filter(e => e.estado === formData.estado)
         : entidades;
@@ -927,13 +939,12 @@ const AtletaProfile = () => {
                                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '1.25rem' }}>
                                     {certificados.map(cert => (
                                         <div key={cert.id} style={{ display: 'flex', flexDirection: 'column', backgroundColor: 'var(--bg-primary)', border: '1px solid var(--border-color)', borderRadius: '10px', overflow: 'hidden' }}>
-                                            <div style={{ height: '180px', backgroundColor: 'var(--bg-tertiary)', borderBottom: '1px solid var(--border-color)', position: 'relative' }}>
-                                                <iframe
-                                                    src={`${getMediaUrl(cert.arquivo_caminho)}#view=FitH&toolbar=0&navpanes=0&scrollbar=0`}
-                                                    title={cert.descricao}
-                                                    style={{ width: '100%', height: '100%', border: 'none', pointerEvents: 'none' }}
-                                                />
-                                                <div style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 10, cursor: 'pointer' }} onClick={() => window.open(getMediaUrl(cert.arquivo_caminho), '_blank')} />
+                                            <div
+                                                onClick={() => handleAbrirCertificado(cert.id)}
+                                                style={{ height: '150px', backgroundColor: 'var(--bg-tertiary)', borderBottom: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.5rem', cursor: 'pointer', color: 'var(--text-secondary)' }}
+                                            >
+                                                <FileText size={40} color="var(--brand-primary)" />
+                                                <span style={{ fontSize: '0.8rem', fontWeight: 600 }}>Documento PDF Protegido</span>
                                             </div>
 
                                             <div style={{ padding: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
@@ -942,15 +953,14 @@ const AtletaProfile = () => {
                                                     <div style={{ fontSize: '0.80rem', color: 'var(--text-muted)' }}>Adicionado em: {formatarData(cert.data_certificado)}</div>
                                                 </div>
                                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', alignItems: 'flex-end' }}>
-                                                    <a
-                                                        href={getMediaUrl(cert.arquivo_caminho)}
-                                                        target="_blank"
-                                                        rel="noopener noreferrer"
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleAbrirCertificado(cert.id)}
                                                         className="btn btn-secondary"
-                                                        style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem', textDecoration: 'none' }}
+                                                        style={{ padding: '0.3rem 0.6rem', fontSize: '0.75rem' }}
                                                     >
                                                         Abrir PDF
-                                                    </a>
+                                                    </button>
                                                     {isEditing && (
                                                         <button
                                                             className="btn"

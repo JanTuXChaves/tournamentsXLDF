@@ -32,6 +32,15 @@ def ensure_schema_columns(target_engine=engine):
             cols = {c["name"] for c in inspector.get_columns("usuario")}
             if "token_version" not in cols:
                 conn.execute(text("ALTER TABLE usuario ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"))
+            if "refresh_jti" not in cols:
+                conn.execute(text("ALTER TABLE usuario ADD COLUMN refresh_jti VARCHAR(64)"))
+
+        if "password_reset_tokens" in existing_tables:
+            cols = {c["name"] for c in inspector.get_columns("password_reset_tokens")}
+            if "code_hash" not in cols:
+                conn.execute(text("ALTER TABLE password_reset_tokens ADD COLUMN code_hash VARCHAR(64)"))
+            if "attempts" not in cols:
+                conn.execute(text("ALTER TABLE password_reset_tokens ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"))
 
         if "colaboradores" in existing_tables:
             cols = {c["name"] for c in inspector.get_columns("colaboradores")}
@@ -56,6 +65,15 @@ def ensure_schema_columns(target_engine=engine):
                 conn.execute(text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_mensalidade_entidade_atleta_mes "
                     "ON mensalidade_atleta (entidade_id, atleta_id, mes_referencia)"
+                ))
+
+        if "pagamentos" in existing_tables:
+            dups_p = conn.execute(text(
+                "SELECT inscricao_id FROM pagamentos GROUP BY inscricao_id HAVING COUNT(*) > 1"
+            )).fetchall()
+            if not dups_p:
+                conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_pagamento_inscricao ON pagamentos (inscricao_id)"
                 ))
 
 

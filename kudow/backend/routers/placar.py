@@ -73,11 +73,10 @@ def _usuario_pode_operar_partida(db: Session, user: models.Usuario, partida: mod
     if user.tipo_usuario == "ENTIDADE":
         return bool(evento and evento.entidade_responsavel_id == user.entidade_id)
     if user.tipo_usuario == "ARBITRO":
-        if user.colaborador_id:
-            colab = db.query(models.Colaborador).filter(models.Colaborador.codcola == user.colaborador_id).first()
-            if colab and colab.entidade_id is not None:
-                return bool(evento and evento.entidade_responsavel_id == colab.entidade_id)
-        return True
+        if not user.colaborador_id or not evento:
+            return False
+        colab = db.query(models.Colaborador).filter(models.Colaborador.codcola == user.colaborador_id).first()
+        return bool(colab and colab.entidade_id is not None and evento.entidade_responsavel_id == colab.entidade_id)
     return False
 
 
@@ -139,22 +138,22 @@ async def websocket_placar(websocket: WebSocket, partida_id: int):
 
     can_control = False
 
-    if partida_id in estado_partidas:
-        await websocket.send_json(estado_partidas[partida_id])
-    else:
-        estado_inicial = {
-            "partida_id": partida_id,
-            "pontos_atleta_1": 0,
-            "pontos_atleta_2": 0,
-            "punicoes_atleta_1": 0,
-            "punicoes_atleta_2": 0,
-            "tempo_restante_segundos": 180,
-            "status_partida": "PRONTO"
-        }
-        _store_estado_partida(partida_id, estado_inicial)
-        await websocket.send_json(estado_inicial)
-
     try:
+        if partida_id in estado_partidas:
+            await websocket.send_json(estado_partidas[partida_id])
+        else:
+            estado_inicial = {
+                "partida_id": partida_id,
+                "pontos_atleta_1": 0,
+                "pontos_atleta_2": 0,
+                "punicoes_atleta_1": 0,
+                "punicoes_atleta_2": 0,
+                "tempo_restante_segundos": 180,
+                "status_partida": "PRONTO"
+            }
+            _store_estado_partida(partida_id, estado_inicial)
+            await websocket.send_json(estado_inicial)
+
         while True:
             data = await websocket.receive_text()
             if len(data.encode("utf-8")) > MAX_WS_PAYLOAD_BYTES:
@@ -195,6 +194,8 @@ async def websocket_placar(websocket: WebSocket, partida_id: int):
             except Exception:
                 continue
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(partida_id, websocket)
 
 

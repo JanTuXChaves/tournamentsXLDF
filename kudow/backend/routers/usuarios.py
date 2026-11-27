@@ -5,7 +5,7 @@ import models
 import schemas
 from database import get_db
 from dependencies import get_current_user, get_current_user_allow_password_change
-from security import get_password_hash
+from security import get_password_hash, verify_password
 
 router = APIRouter(
     prefix="/usuarios",
@@ -43,17 +43,39 @@ def update_users_me(
     db: Session = Depends(get_db),
     current_user: models.Usuario = Depends(get_current_user_allow_password_change)
 ):
+    is_forced_change = bool(getattr(current_user, "deve_mudar_senha", False))
+    if is_forced_change and usuario_update.email is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Conclua a alteração obrigatória de senha antes de alterar seu e-mail."
+        )
+
+    alterando_credenciais = bool(usuario_update.email or usuario_update.password)
+    if not is_forced_change and alterando_credenciais:
+        if not usuario_update.current_password or not verify_password(usuario_update.current_password, current_user.hashed_password):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Senha atual obrigatória ou incorreta para atualizar seus dados de acesso."
+            )
+
+    revoke_tokens = False
     if usuario_update.email:
         email_norm = usuario_update.email.strip().lower()
         db_user = db.query(models.Usuario).filter(func.lower(models.Usuario.email) == email_norm).first()
         if db_user and db_user.id != current_user.id:
             raise HTTPException(status_code=400, detail="Este e-mail já está sendo usado por outro usuário.")
+        if current_user.email != email_norm:
+            revoke_tokens = True
         current_user.email = email_norm
 
     if usuario_update.password:
         current_user.hashed_password = get_password_hash(usuario_update.password)
         current_user.deve_mudar_senha = False
+        revoke_tokens = True
+
+    if revoke_tokens:
         current_user.token_version = int(getattr(current_user, "token_version", 0) or 0) + 1
+        current_user.refresh_jti = None
 
     db.commit()
     db.refresh(current_user)
@@ -171,6 +193,7 @@ def update_usuario(
 
     if revoke_tokens:
         db_user.token_version = int(getattr(db_user, "token_version", 0) or 0) + 1
+        db_user.refresh_jti = None
 
     try:
         db.commit()

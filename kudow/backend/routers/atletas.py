@@ -1,12 +1,14 @@
 import csv
 import io
 import os
+import re
 import secrets
 import uuid
 from datetime import date, datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -17,7 +19,9 @@ from dependencies import get_current_user, get_optional_current_user
 from security import get_password_hash
 from security_utils import (
     MAX_CSV_BYTES,
+    MAX_CSV_ROWS,
     MAX_UPLOAD_BYTES,
+    normalize_cpf,
     sanitize_csv_cell,
     validate_and_reencode_image,
     validate_pdf_bytes,
@@ -30,8 +34,12 @@ router = APIRouter(
 
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MEDIA_DIR = os.path.join(BACKEND_DIR, "media", "atletas")
-CERTIFICADOS_DIR = os.path.join(BACKEND_DIR, "media", "certificados")
+PRIVATE_MEDIA_DIR = os.path.join(BACKEND_DIR, "private_media")
+DOCS_DIR = os.path.join(PRIVATE_MEDIA_DIR, "documentos")
+CERTIFICADOS_DIR = os.path.join(PRIVATE_MEDIA_DIR, "certificados")
+LEGACY_CERTIFICADOS_DIR = os.path.join(BACKEND_DIR, "media", "certificados")
 os.makedirs(MEDIA_DIR, exist_ok=True)
+os.makedirs(DOCS_DIR, exist_ok=True)
 os.makedirs(CERTIFICADOS_DIR, exist_ok=True)
 
 
@@ -62,12 +70,17 @@ def criar_atleta(
         raise HTTPException(status_code=403, detail="Apenas administradores ou entidades podem cadastrar atletas.")
 
     try:
+        atleta_data = atleta.model_dump(exclude={'email'})
         if atleta.cpf:
-            atleta_existente = db.query(models.Atleta).filter(models.Atleta.cpf == atleta.cpf).first()
+            cpf_norm = normalize_cpf(atleta.cpf)
+            cpf_digits = re.sub(r"\D", "", cpf_norm or "")
+            atleta_existente = db.query(models.Atleta).filter(
+                (models.Atleta.cpf == cpf_norm) | (models.Atleta.cpf == cpf_digits)
+            ).first()
             if atleta_existente:
                 raise HTTPException(status_code=400, detail="CPF já cadastrado")
+            atleta_data["cpf"] = cpf_norm
 
-        atleta_data = atleta.model_dump(exclude={'email'})
         if current_user.tipo_usuario == 'ENTIDADE':
             atleta_data["entidade_id"] = current_user.entidade_id
 
@@ -126,16 +139,21 @@ async def importar_csv_atletas(
 
     try:
         decoded_content = contents.decode('utf-8-sig')
-        csv_reader = csv.DictReader(io.StringIO(decoded_content))
+        rows = list(csv.DictReader(io.StringIO(decoded_content)))
+        if len(rows) > MAX_CSV_ROWS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"O arquivo CSV excede o limite máximo de {MAX_CSV_ROWS} linhas por importação."
+            )
 
         sucessos = 0
         erros = 0
 
-        for row in csv_reader:
+        for row in rows:
             try:
                 nome = sanitize_csv_cell(row.get('Nome') or row.get('nome'))
                 email = (row.get('Email') or row.get('email') or '').strip().lower()
-                cpf = sanitize_csv_cell(row.get('CPF') or row.get('cpf'))
+                cpf = normalize_cpf(sanitize_csv_cell(row.get('CPF') or row.get('cpf')))
                 data_nascimento = (row.get('Data de Nascimento') or row.get('data_nascimento') or '').strip()
 
                 if not nome:
@@ -143,7 +161,10 @@ async def importar_csv_atletas(
                     continue
 
                 if cpf:
-                    existente = db.query(models.Atleta).filter(models.Atleta.cpf == cpf).first()
+                    cpf_digits = re.sub(r"\D", "", cpf)
+                    existente = db.query(models.Atleta).filter(
+                        (models.Atleta.cpf == cpf) | (models.Atleta.cpf == cpf_digits)
+                    ).first()
                     if existente:
                         erros += 1
                         continue
@@ -214,6 +235,9 @@ async def importar_csv_atletas(
         db.commit()
         return {"sucessos": sucessos, "erros": erros}
 
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception:
         db.rollback()
         raise HTTPException(status_code=500, detail="Erro ao processar arquivo CSV.")
@@ -234,6 +258,7 @@ def _mascarar_dados_sensiveis_atleta(db: Session, atleta: models.Atleta, current
             atleta.cpf = "***.***.***-**"
         atleta.telefone = None
         atleta.endereco = None
+        atleta.data_nascimento = None
         atleta.motivo_bloqueio = None
     return atleta
 
@@ -433,10 +458,17 @@ def atualizar_atleta(
         if "entidade_id" in update_fields and update_fields["entidade_id"] != current_user.entidade_id:
             raise HTTPException(status_code=403, detail="Sua entidade não pode transferir o atleta para outra entidade.")
 
-    if "cpf" in update_fields and update_fields["cpf"] and update_fields["cpf"] != atleta.cpf:
-        atleta_existente = db.query(models.Atleta).filter(models.Atleta.cpf == update_fields["cpf"]).first()
-        if atleta_existente:
-            raise HTTPException(status_code=400, detail="CPF já cadastrado para outro atleta")
+    if "cpf" in update_fields and update_fields["cpf"]:
+        cpf_norm = normalize_cpf(update_fields["cpf"])
+        cpf_digits = re.sub(r"\D", "", cpf_norm or "")
+        update_fields["cpf"] = cpf_norm
+        if cpf_norm != atleta.cpf:
+            atleta_existente = db.query(models.Atleta).filter(
+                models.Atleta.codatl != atleta_id,
+                (models.Atleta.cpf == cpf_norm) | (models.Atleta.cpf == cpf_digits)
+            ).first()
+            if atleta_existente:
+                raise HTTPException(status_code=400, detail="CPF já cadastrado para outro atleta")
 
     for key, value in update_fields.items():
         setattr(atleta, key, value)
@@ -562,13 +594,40 @@ def upload_documento(
     else:
         sanitized_bytes = validate_and_reencode_image(content, ext)
 
+    os.makedirs(DOCS_DIR, exist_ok=True)
     safe_name = f"doc_{atleta_id}_{uuid.uuid4().hex[:8]}{ext}"
-    file_path = os.path.join(MEDIA_DIR, safe_name)
-    rel_path = f"media/atletas/{safe_name}"
+    file_path = os.path.join(DOCS_DIR, safe_name)
+    rel_path = f"/atletas/{atleta_id}/documento/{safe_name}"
     with open(file_path, "wb") as buffer:
         buffer.write(sanitized_bytes)
 
     return {"filename": safe_name, "path": rel_path, "mensagem": "Documento enviado com sucesso"}
+
+
+@router.get("/{atleta_id}/documento/{filename}")
+def download_documento(
+    atleta_id: int,
+    filename: str,
+    db: Session = Depends(get_db),
+    current_user: models.Usuario = Depends(get_current_user)
+):
+    atleta = db.query(models.Atleta).filter(models.Atleta.codatl == atleta_id).first()
+    if not atleta:
+        raise HTTPException(status_code=404, detail="Atleta não encontrado")
+    _verificar_permissao_escrita_atleta(atleta, current_user, permitir_atleta=True)
+
+    if not re.fullmatch(rf"doc_{atleta_id}_[0-9a-f]{{8}}\.(pdf|png|jpg|jpeg|webp)", filename):
+        raise HTTPException(status_code=404, detail="Documento não encontrado")
+
+    base_dir = os.path.abspath(DOCS_DIR)
+    full_path = os.path.abspath(os.path.join(base_dir, filename))
+    try:
+        in_dir = os.path.commonpath([base_dir, full_path]) == base_dir
+    except ValueError:
+        in_dir = False
+    if not in_dir or not os.path.isfile(full_path):
+        raise HTTPException(status_code=404, detail="Documento não encontrado")
+    return FileResponse(full_path)
 
 
 @router.post("/{atleta_id}/foto", response_model=schemas.AtletaResponse)
@@ -618,12 +677,52 @@ def upload_foto(
 
 
 @router.get("/{atleta_id}/certificados", response_model=list[schemas.CertificadoResponse])
-def listar_certificados(atleta_id: int, db: Session = Depends(get_db)):
+def listar_certificados(
+    atleta_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.Usuario = Depends(get_current_user)
+):
     atleta = db.query(models.Atleta).filter(models.Atleta.codatl == atleta_id).first()
     if not atleta:
         raise HTTPException(status_code=404, detail="Atleta não encontrado")
 
+    _verificar_permissao_escrita_atleta(atleta, current_user, permitir_atleta=True)
     return db.query(models.CertificadoAtleta).filter(models.CertificadoAtleta.atleta_id == atleta_id).all()
+
+
+@router.get("/{atleta_id}/certificados/{cert_id}/arquivo")
+def download_certificado(
+    atleta_id: int,
+    cert_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.Usuario = Depends(get_current_user)
+):
+    atleta = db.query(models.Atleta).filter(models.Atleta.codatl == atleta_id).first()
+    if not atleta:
+        raise HTTPException(status_code=404, detail="Atleta não encontrado")
+    _verificar_permissao_escrita_atleta(atleta, current_user, permitir_atleta=True)
+
+    certificado = db.query(models.CertificadoAtleta).filter(
+        models.CertificadoAtleta.id == cert_id,
+        models.CertificadoAtleta.atleta_id == atleta_id
+    ).first()
+    if not certificado:
+        raise HTTPException(status_code=404, detail="Certificado não encontrado")
+
+    rel = (certificado.arquivo_caminho or "").lstrip("/")
+    full_path = os.path.abspath(os.path.join(BACKEND_DIR, rel))
+    allowed_dirs = [os.path.abspath(CERTIFICADOS_DIR), os.path.abspath(LEGACY_CERTIFICADOS_DIR)]
+    in_allowed = False
+    for d in allowed_dirs:
+        try:
+            if os.path.commonpath([d, full_path]) == d:
+                in_allowed = True
+                break
+        except ValueError:
+            continue
+    if not in_allowed or not os.path.isfile(full_path):
+        raise HTTPException(status_code=404, detail="Arquivo do certificado não encontrado")
+    return FileResponse(full_path, media_type="application/pdf")
 
 
 @router.post("/{atleta_id}/certificados", response_model=schemas.CertificadoResponse, status_code=status.HTTP_201_CREATED)
@@ -651,9 +750,10 @@ def upload_certificado(
 
     validate_pdf_bytes(content)
 
+    os.makedirs(CERTIFICADOS_DIR, exist_ok=True)
     safe_filename = f"cert_{atleta_id}_{uuid.uuid4().hex[:8]}.pdf"
     file_path = os.path.join(CERTIFICADOS_DIR, safe_filename)
-    rel_path = f"media/certificados/{safe_filename}"
+    rel_path = f"private_media/certificados/{safe_filename}"
 
     with open(file_path, "wb") as buffer:
         buffer.write(content)
@@ -695,7 +795,8 @@ def deletar_certificado(
 
     try:
         full_cert_path = os.path.abspath(os.path.join(BACKEND_DIR, certificado.arquivo_caminho.lstrip("/")))
-        if os.path.commonpath([CERTIFICADOS_DIR, full_cert_path]) == CERTIFICADOS_DIR and os.path.exists(full_cert_path):
+        allowed_dirs = [os.path.abspath(CERTIFICADOS_DIR), os.path.abspath(LEGACY_CERTIFICADOS_DIR)]
+        if any(os.path.commonpath([d, full_cert_path]) == d for d in allowed_dirs) and os.path.exists(full_cert_path):
             os.remove(full_cert_path)
     except Exception as e:
         print(f"Erro ao deletar arquivo {certificado.arquivo_caminho}: {e}")

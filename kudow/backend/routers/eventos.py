@@ -3,14 +3,14 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import models, schemas
 from database import get_db
 from dependencies import get_current_user, get_optional_current_user
 from security import get_password_hash
-from security_utils import MAX_CSV_BYTES, sanitize_csv_cell
+from security_utils import MAX_CSV_BYTES, MAX_CSV_ROWS, sanitize_csv_cell
 import os, csv, io, re, secrets
-from typing import Optional
+from typing import Literal, Optional
 from collections import defaultdict
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4, landscape
@@ -424,9 +424,7 @@ def gerar_chaves(
     db.commit()
     return {"mensagem": f"Chaves geradas com sucesso. Total de {partidas_criadas_total} partidas criadas."}
 
-BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PDF_DIR = os.path.join(BACKEND_DIR, "media", "pdfs")
-os.makedirs(PDF_DIR, exist_ok=True)
+# PDFs gerados diretamente em memória via StreamingResponse
 
 @router.get("/{evento_id}/pdf")
 def gerar_pdf_chaves(evento_id: int, db: Session = Depends(get_db)):
@@ -681,9 +679,17 @@ def listar_inscricoes_evento(
             })
     return resultado
 
+def _verificar_permissao_arbitro_evento(db: Session, current_user: models.Usuario, evento: models.Evento) -> None:
+    if not current_user.colaborador_id:
+        raise HTTPException(status_code=403, detail="Árbitro sem vínculo de colaborador não pode operar este evento.")
+    colab = db.query(models.Colaborador).filter(models.Colaborador.codcola == current_user.colaborador_id).first()
+    if not colab or colab.entidade_id is None or evento.entidade_responsavel_id != colab.entidade_id:
+        raise HTTPException(status_code=403, detail="Árbitro não vinculado à entidade organizadora deste evento.")
+
+
 class PesagemOficialRequest(BaseModel):
-    peso_aferido: float
-    acao: Optional[str] = "VALIDAR"
+    peso_aferido: float = Field(gt=0, le=400)
+    acao: Literal["VALIDAR", "REENQUADRAR", "REPROVAR"] = "VALIDAR"
     nova_categoria_id: Optional[int] = None
 
 @router.put("/{evento_id}/inscricoes/{inscricao_id}/pesagem")
@@ -702,6 +708,8 @@ def registrar_pesagem_oficial(
         raise HTTPException(status_code=404, detail="Evento não encontrado.")
     if current_user.tipo_usuario == "ENTIDADE" and evento.entidade_responsavel_id != current_user.entidade_id:
         raise HTTPException(status_code=403, detail="Sua entidade não é a organizadora responsável por este torneio.")
+    elif current_user.tipo_usuario == "ARBITRO":
+        _verificar_permissao_arbitro_evento(db, current_user, evento)
 
     inscricao = db.query(models.Inscricao).filter(
         models.Inscricao.codinsc == inscricao_id,
@@ -717,6 +725,9 @@ def registrar_pesagem_oficial(
     atleta.peso = dados.peso_aferido
 
     if dados.acao == "REENQUADRAR" and dados.nova_categoria_id:
+        nova_cat = db.query(models.Categoria).filter(models.Categoria.codcat == dados.nova_categoria_id).first()
+        if not nova_cat:
+            raise HTTPException(status_code=404, detail="Nova categoria não encontrada.")
         inscricao.categoria_id = dados.nova_categoria_id
         inscricao.status = "CONFIRMADA"
     elif dados.acao == "REPROVAR":
@@ -757,6 +768,12 @@ def adicionar_inscricao_admin(evento_id: int, request: InscricaoAdminRequest, db
     atleta = db.query(models.Atleta).filter(models.Atleta.codatl == request.atleta_id).first()
     if not atleta:
         raise HTTPException(status_code=404, detail="Atleta não encontrado")
+    if atleta.status_bloqueio:
+        raise HTTPException(status_code=403, detail=f"Atleta bloqueado. Motivo: {atleta.motivo_bloqueio or 'Restrição cadastral'}")
+
+    categoria = db.query(models.Categoria).filter(models.Categoria.codcat == request.categoria_id).first()
+    if not categoria:
+        raise HTTPException(status_code=404, detail="Categoria não encontrada")
 
     existente = db.query(models.Inscricao).filter(
         models.Inscricao.evento_id == evento_id,
@@ -842,7 +859,12 @@ async def importar_csv_atletas_torneio(
 
     try:
         decoded_content = contents.decode('utf-8-sig')
-        csv_reader = csv.DictReader(io.StringIO(decoded_content))
+        rows = list(csv.DictReader(io.StringIO(decoded_content)))
+        if len(rows) > MAX_CSV_ROWS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"O arquivo CSV excede o limite máximo de {MAX_CSV_ROWS} linhas por importação."
+            )
 
         categorias_existentes = db.query(models.Categoria).all()
         cat_map = {}
@@ -861,7 +883,7 @@ async def importar_csv_atletas_torneio(
 
         from datetime import datetime
 
-        for idx, row in enumerate(csv_reader, start=2):
+        for idx, row in enumerate(rows, start=2):
             total_processados += 1
             nome = sanitize_csv_cell(row.get('Nome') or row.get('nome') or row.get('Atleta') or '') or ''
             cpf_raw = (row.get('CPF') or row.get('cpf') or '').strip()
@@ -1110,10 +1132,7 @@ def atualizar_resultado(
     if current_user.tipo_usuario == 'MASTER':
         pass
     elif current_user.tipo_usuario == 'ARBITRO':
-        if current_user.colaborador_id:
-            colab = db.query(models.Colaborador).filter(models.Colaborador.codcola == current_user.colaborador_id).first()
-            if colab and colab.entidade_id is not None and evento.entidade_responsavel_id != colab.entidade_id:
-                raise HTTPException(status_code=403, detail="Árbitro não vinculado à entidade organizadora deste evento.")
+        _verificar_permissao_arbitro_evento(db, current_user, evento)
     elif current_user.tipo_usuario == 'ENTIDADE':
         if evento.entidade_responsavel_id != current_user.entidade_id:
             raise HTTPException(status_code=403, detail="Sua entidade não tem permissão para gerenciar as partidas deste evento.")
@@ -1450,6 +1469,29 @@ def inscrever_atleta(evento_id: int, inscricao: schemas.InscricaoCreate, db: Ses
     if not categoria_escolhida:
         raise HTTPException(status_code=404, detail="Categoria selecionada não encontrada.")
 
+    from datetime import date, datetime
+    from services.mercadopago_service import calcular_taxas
+
+    sexo_atl = (atleta.sexo or "MASCULINO").strip().upper()
+    prefix_sexo = sexo_atl[0] if sexo_atl else "M"
+    cat_sexo = (categoria_escolhida.sexo or "").strip().upper()
+    if cat_sexo and not cat_sexo.startswith(prefix_sexo):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Categoria incompatível com o sexo cadastrado do atleta ({sexo_atl})."
+        )
+
+    hoje = date.today()
+    if atleta.data_nascimento and categoria_escolhida.idade_minima is not None and categoria_escolhida.idade_maxima is not None:
+        idade = hoje.year - atleta.data_nascimento.year - (
+            (hoje.month, hoje.day) < (atleta.data_nascimento.month, atleta.data_nascimento.day)
+        )
+        if not (categoria_escolhida.idade_minima <= idade <= categoria_escolhida.idade_maxima):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Idade do atleta ({idade} anos) fora da faixa etária da categoria ({categoria_escolhida.idade_minima} a {categoria_escolhida.idade_maxima} anos)."
+            )
+
     is_absoluto = (categoria_escolhida.classificacao or "").strip().upper() in ("ABSOLUTO", "LIVRE")
     if atleta.peso is not None and categoria_escolhida.peso_maximo is not None and not is_absoluto:
         if float(atleta.peso) > float(categoria_escolhida.peso_maximo):
@@ -1465,24 +1507,23 @@ def inscrever_atleta(evento_id: int, inscricao: schemas.InscricaoCreate, db: Ses
     if inscricao_existente:
         raise HTTPException(status_code=400, detail="Este atleta já está inscrito neste evento")
 
-    from datetime import date, datetime
-    from services.mercadopago_service import calcular_taxas
-
-    hoje = date.today()
     if evento.data_inicio_inscricao and hoje < evento.data_inicio_inscricao:
         raise HTTPException(status_code=400, detail="Inscrições ainda não abertas para este evento")
     if evento.data_fim_inscricao and hoje > evento.data_fim_inscricao:
         raise HTTPException(status_code=400, detail="Inscrições encerradas para este evento")
 
+    valor_bruto = float(evento.valor_inscricao) if evento.valor_inscricao is not None else 80.00
+    is_gratuito = (valor_bruto == 0.0)
+
     nova_inscricao = models.Inscricao(
         evento_id=evento_id,
         atleta_id=inscricao.atleta_id,
-        categoria_id=inscricao.categoria_id
+        categoria_id=inscricao.categoria_id,
+        status="CONFIRMADA" if is_gratuito else "PENDENTE_PAGAMENTO"
     )
     db.add(nova_inscricao)
     db.flush()
 
-    valor_bruto = float(evento.valor_inscricao or 80.00)
     taxas = calcular_taxas(db, valor_bruto, "INSCRICAO_TORNEIO")
     novo_pagamento = models.Pagamento(
         inscricao_id=nova_inscricao.codinsc,
@@ -1491,10 +1532,11 @@ def inscrever_atleta(evento_id: int, inscricao: schemas.InscricaoCreate, db: Ses
         valor_bruto=valor_bruto,
         taxa_kudow=taxas["taxa_kudow"],
         valor_liquido_entidade=taxas["valor_liquido_entidade"],
-        status="PENDENTE",
-        status_repasse="AGUARDANDO_REPASSE",
-        forma_pagamento="PIX",
-        created_at=datetime.now()
+        status="PAGO" if is_gratuito else "PENDENTE",
+        status_repasse="REPASSADO" if is_gratuito else "AGUARDANDO_REPASSE",
+        forma_pagamento="GRATUITO" if is_gratuito else "PIX",
+        created_at=datetime.now(),
+        pago_em=datetime.now() if is_gratuito else None
     )
     db.add(novo_pagamento)
 
